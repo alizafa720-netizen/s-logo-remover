@@ -75,12 +75,38 @@ moving across an opaque corner logo, `test/realistic-logo-video.mp4`):
 
 Measured (this machine): realistic 5s 720x1280 video **32-36s**
 (old engine 17.7s, but blurry) → ~1-1.2 min per 10s here; photo
-0.65s. Model download 28MB in ~13s. **RAM is the risk:** peak
-~525MB in-process during AI inference (ONNX activations; mem-pattern
-disabled or it grows past 900MB) plus ffmpeg children — that is at/
-over blitz.cloud's 512MB free limit. Deploy must be live-tested
-with a real video job; if the container OOM-kills, options are a
-bigger host or `INPAINT_ENGINE=opencv` (blur returns). Proof:
+0.65s. Model download 28MB in ~13s.
+
+**RAM fix (2026-12-18, after live OOM on blitz 512MB):** the first
+live realistic-video job died (504, container restart) — decoder +
+AI + encoder running at once peaked **814MB RSS** (python 556MB +
+ffmpeg children 258MB) locally. Fixes, all measured:
+- glibc `mallopt(M_MMAP_THRESHOLD, 64KB)` at import + ONNX
+  `enable_cpu_mem_arena=False` + mem-pattern off: AI-only peak
+  517MB → **~396MB** (302px crop). MI-GAN resizes internally to
+  512, so input size barely moves RAM (256px: 396MB too); AI input
+  cap lowered 640 → 384 (`AI_MAX_DIM`) for large boxes.
+- **Two-pass pipeline:** pass A decodes in-process (OpenCV, no
+  ffmpeg decoder child) + AI, storing only the changed
+  sub-rectangle per frame in a temp file; AI session is then
+  unloaded + `malloc_trim`; pass B re-decodes with ffmpeg and
+  encodes (AI idle). Encoder x264 params trimmed
+  (`rc-lookahead=0:ref=1:bframes=0:aq-mode=0`, CRF 15 unchanged):
+  encoder child 145MB → ~95MB.
+- Two-pass without in-process decode still peaked 517MB PSS;
+  in-process decode removes the decoder child from the AI peak.
+- **Final measured peak (full realistic-video run, PSS sampled
+  every 0.25s): 402MB total** (python peak 402MB in pass A;
+  ffmpeg children peak 184MB in pass B while python is low after
+  AI unload) — comfortably under 512MB. Output verified:
+  150/150 frames, 720x1280, 30fps, 5.000s, audio MD5 identical,
+  frames at 1.9s/2.8s viewed: logo gone, hand/arm sharp original,
+  wood grain reconstructed, no blur patch (small AI artifact on
+  the arm where it was fully hidden behind the logo, as before).
+  Proof: `proof/realistic-ramfix.mp4`, `proof/ramfix-1.9.png`,
+  `proof/ramfix-2.8.png`. Local wall time during this run was
+  CPU-throttled and is not a speed measure; re-measure on host.
+Proof:
 `proof/old-vs-new-video-compare.png` (before/old/new at hand-over-
 logo and hand-passed moments, viewed by eye: old = big blur patch
 smearing the arm; new = logo gone, arm/hand sharp original, wood
@@ -206,6 +232,7 @@ Env vars: `PORT` (host), `MAX_UPLOAD_MB` (200), `MAX_DURATION_S`
 (medium; `fast`/`veryfast` speeds encoding but grows files),
 `MAX_PARALLEL_JOBS` (1), `MAX_QUEUED_JOBS` (4), `JOB_TTL_S` (1800),
 `INPAINT_ENGINE` (auto|migan|opencv), `AI_KEYFRAME_EVERY` (5),
+`AI_MAX_DIM` (384),
 `MODEL_DIR`, `MODEL_URL`.
 
 **Free-host honesty:** needs Python 3.11+, ffmpeg binary, and real

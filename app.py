@@ -21,6 +21,7 @@ Engine (v2, after cheena rejected the blur patch on his real video):
    optical flow. OpenCV Telea/NS+Laplace remains as fallback if the
    model cannot download/load. See README.md for honest limits.
 """
+import gc
 import hashlib
 import json
 import os
@@ -31,8 +32,17 @@ import threading
 import time
 import uuid
 
+try:  # glibc: return big freed blocks to the OS instead of hoarding
+    # them in the heap arena. Measured: AI peak 447MB -> 396MB.
+    import ctypes
+    ctypes.CDLL("libc.so.6").mallopt(-3, 65536)  # M_MMAP_THRESHOLD
+except Exception:
+    pass
+
 import cv2
 import numpy as np
+
+cv2.setNumThreads(2)  # optical flow buffers grow with thread count
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -53,6 +63,9 @@ JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "1800"))  # result kept 30 min
 # AI inpainting: "auto" = MI-GAN ONNX if it loads, else OpenCV fallback.
 INPAINT_ENGINE = os.environ.get("INPAINT_ENGINE", "auto").lower()
 AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "5")))
+# MI-GAN resizes internally to 512, so a bigger input mostly costs
+# RAM/time, not quality. 384 keeps texture detail on the fill.
+AI_MAX_DIM = max(128, int(os.environ.get("AI_MAX_DIM", "384")))
 MODEL_URL = os.environ.get(
     "MODEL_URL",
     "https://huggingface.co/andraniksargsyan/migan/resolve/main/"
@@ -227,9 +240,11 @@ def _get_ai_session():
             opts.intra_op_num_threads = 1  # same speed, ~30MB less RAM
             opts.inter_op_num_threads = 1
             # Without this the ONNX arena grows run after run
-            # (measured 515MB -> 923MB peak); with it peak stays
-            # ~470-500MB, inside the 512MB free-host limit.
+            # (measured 515MB -> 923MB peak).
             opts.enable_mem_pattern = False
+            # Measured: CPU arena off + mallopt mmap threshold takes
+            # AI-inference peak from ~517MB to ~396MB (302px crop).
+            opts.enable_cpu_mem_arena = False
             opts.graph_optimization_level = \
                 ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             _ai_session = ort.InferenceSession(
@@ -239,6 +254,17 @@ def _get_ai_session():
             _ai_failed = True
             _ai_session = None
     return _ai_session
+
+
+def _unload_ai_session():
+    """Free the ONNX session between video passes. Measured: python
+    RSS drops ~400MB -> ~115MB after unload + malloc_trim, so the
+    encode pass (decoder + encoder children) fits easily. The model
+    file stays cached on disk; next job reloads it in <1s."""
+    global _ai_session
+    with _ai_lock:
+        _ai_session = None
+    _malloc_trim()
 
 
 def inpaint_crop(crop, mask):
@@ -251,22 +277,25 @@ def inpaint_crop(crop, mask):
         h, w = crop.shape[:2]
         scale = 1.0
         work, wmask = crop, mask
-        if max(h, w) > 640:  # cap AI input for RAM/speed on free hosts
-            scale = 640 / max(h, w)
+        if max(h, w) > AI_MAX_DIM:  # cap AI input for RAM/speed
+            scale = AI_MAX_DIM / max(h, w)
             work = cv2.resize(crop, (int(w * scale), int(h * scale)),
                               interpolation=cv2.INTER_AREA)
             wmask = cv2.resize(mask, (work.shape[1], work.shape[0]),
                                interpolation=cv2.INTER_NEAREST)
         img = cv2.cvtColor(work, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
         img = np.ascontiguousarray(img[None], dtype=np.uint8)
-        mk = np.where(wmask > 0, 0, 255).astype(np.uint8)[None, None]
+        mk = np.full((1, 1) + wmask.shape, 255, np.uint8)
+        mk[0, 0][wmask > 0] = 0
         out = session.run(None, {"image": img, "mask": mk})[0][0]
         filled = cv2.cvtColor(out.transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
         if scale < 1.0:
             filled = cv2.resize(filled, (w, h),
                                 interpolation=cv2.INTER_CUBIC)
         # AI may only change the mask; outside it stays original crop.
-        return np.where(mask[:, :, None] > 0, filled, crop)
+        keep = mask == 0
+        filled[keep] = crop[keep]
+        return filled
     except Exception:
         return inpaint_crop_opencv(crop, mask)
 
@@ -348,6 +377,18 @@ class BoxCleaner:
             mask[self.y0 - self.cy0:self.y1 - self.cy0,
                  self.x0 - self.cx0:self.x1 - self.cx0] = 255
         self.mask = mask
+        # Sub-rectangle that can actually change (mask bbox + feather).
+        # The two-pass video pipeline stores only this per frame.
+        ys, xs = np.where(mask > 0)
+        if len(xs):
+            pad = 6
+            self.sx0 = max(0, int(xs.min()) - pad)
+            self.sy0 = max(0, int(ys.min()) - pad)
+            self.sx1 = min(cw, int(xs.max()) + 1 + pad)
+            self.sy1 = min(ch, int(ys.max()) + 1 + pad)
+        else:
+            self.sx0, self.sy0, self.sx1, self.sy1 = 0, 0, cw, ch
+        self._grid = None
         alpha_mask = mask
         # feather only the mask edge so the seam disappears
         self.alpha = cv2.GaussianBlur(alpha_mask, (0, 0), 1.2).astype(np.float32) / 255.0
@@ -356,7 +397,8 @@ class BoxCleaner:
         self.prev_gray = None
         self.frame_no = 0
 
-    def clean(self, frame):
+    def clean_crop(self, frame):
+        """Return the blended crop only (no full-frame copy)."""
         crop = frame[self.cy0:self.cy1, self.cx0:self.cx1]
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         warped = None
@@ -364,12 +406,16 @@ class BoxCleaner:
             try:
                 flow = cv2.calcOpticalFlowFarneback(
                     self.prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
-                hh, ww = gray.shape
-                gx, gy = np.meshgrid(np.arange(ww, dtype=np.float32),
-                                     np.arange(hh, dtype=np.float32))
+                if self._grid is None:
+                    hh, ww = gray.shape
+                    self._grid = np.meshgrid(
+                        np.arange(ww, dtype=np.float32),
+                        np.arange(hh, dtype=np.float32))
+                gx, gy = self._grid
                 warped = cv2.remap(self.prev_clean, gx - flow[:, :, 0],
                                    gy - flow[:, :, 1], cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REPLICATE)
+                del flow
             except cv2.error:
                 warped = None
         keyframe = (warped is None
@@ -377,14 +423,21 @@ class BoxCleaner:
         if keyframe:
             filled = inpaint_crop(crop, self.mask)
         else:
-            filled = np.where(self.mask[:, :, None] > 0, warped, crop)
+            filled = warped
+            keep = self.mask == 0
+            filled[keep] = crop[keep]
         self.prev_clean = filled.copy()
         self.prev_gray = gray
         self.frame_no += 1
+        region = crop.astype(np.float32)
+        blended = filled.astype(np.float32) * self.alpha3 + \
+            region * (1 - self.alpha3)
+        return blended.astype(np.uint8)
+
+    def clean(self, frame):
+        blended = self.clean_crop(frame)
         out = frame.copy()  # original pixels everywhere...
-        region = out[self.cy0:self.cy1, self.cx0:self.cx1].astype(np.float32)
-        blended = filled.astype(np.float32) * self.alpha3 + region * (1 - self.alpha3)
-        out[self.cy0:self.cy1, self.cx0:self.cx1] = blended.astype(np.uint8)
+        out[self.cy0:self.cy1, self.cx0:self.cx1] = blended
         return out
 
 
@@ -463,31 +516,46 @@ def sample_frames(path, count=12):
     return frames
 
 
-def process_video(path, out, info, box, progress_cb=None):
-    """Clean the box from every frame. Quality lock lives here: original
-    pixels outside the box, same resolution/fps/duration, audio copied.
-    Returns frame count. Raises ValueError with a Roman Urdu message."""
-    W, H, fps = info["w"], info["h"], info["fps"]
-    total = max(1, int(info["duration"] * fps)) if info["duration"] else 0
-    dec = subprocess.Popen(
+def _decoder(path):
+    return subprocess.Popen(
         ["ffmpeg", "-v", "error", "-threads", "1", "-i", path,
          "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
         stdout=subprocess.PIPE)
-    enc_cmd = ["ffmpeg", "-v", "error", "-y",
-               "-f", "rawvideo", "-pix_fmt", "bgr24",
-               "-s", f"{W}x{H}", "-r", f"{fps:.6f}", "-i", "-",
-               "-i", path,
-               "-map", "0:v:0"]
-    if info["has_audio"]:
-        enc_cmd += ["-map", "1:a:0", "-c:a", "copy"]
-    enc_cmd += ["-c:v", "libx264", "-crf", CRF, "-preset", PRESET,
-                "-x264-params", "threads=1:rc-lookahead=10:sync-lookahead=0",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-    if info["duration"] > 0:
-        enc_cmd += ["-t", f"{info['duration']:.3f}"]
-    enc_cmd.append(out)
-    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE,
-                           stderr=subprocess.PIPE)
+
+
+def _read_frame(dec, frame_bytes):
+    raw = b""
+    while len(raw) < frame_bytes:
+        chunk = dec.stdout.read(frame_bytes - len(raw))
+        if not chunk:
+            break
+        raw += chunk
+    return raw if len(raw) == frame_bytes else None
+
+
+def _malloc_trim():
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def process_video(path, out, info, box, progress_cb=None):
+    """Clean the box from every frame. Quality lock lives here: original
+    pixels outside the box, same resolution/fps/duration, audio copied.
+    Returns frame count. Raises ValueError with a Roman Urdu message.
+
+    Two passes, for the 512MB free-host limit: pass A runs decoder +
+    AI and stores only the changed sub-rectangle of each frame in a
+    temp file; pass B re-decodes and encodes with the AI idle. Running
+    decoder + AI + encoder at once peaked ~814MB RSS and OOM-killed
+    the blitz.cloud container; sequential passes keep each phase
+    comfortably under the limit."""
+    W, H, fps = info["w"], info["h"], info["fps"]
+    total = max(1, int(info["duration"] * fps)) if info["duration"] else 0
+    frame_bytes = W * H * 3
     # Static-pixel mask: fill only the never-changing logo pixels so a
     # moving hand/object inside the box stays original and sharp.
     m = 56
@@ -498,44 +566,122 @@ def process_video(path, out, info, box, progress_cb=None):
     except Exception:
         mask = None
     cleaner = BoxCleaner(W, H, box, mask_override=mask)
-    frame_bytes = W * H * 3
+    sx0, sy0, sx1, sy1 = cleaner.sx0, cleaner.sy0, cleaner.sx1, cleaner.sy1
+    sub_bytes = (sx1 - sx0) * (sy1 - sy0) * 3
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix="slr-crops-",
+                                         dir=os.path.dirname(
+                                             os.path.abspath(out)))
     frames = 0
     try:
-        while True:
-            raw = b""
-            while len(raw) < frame_bytes:
-                chunk = dec.stdout.read(frame_bytes - len(raw))
-                if not chunk:
-                    break
-                raw += chunk
-            if len(raw) < frame_bytes:
-                break
-            frame = np.frombuffer(raw, np.uint8).reshape(H, W, 3)
-            enc.stdin.write(cleaner.clean(frame).tobytes())
-            frames += 1
-            if progress_cb and total and frames % 5 == 0:
-                progress_cb(min(99, int(frames * 100 / total)))
-    finally:
-        dec.stdout.close()
-        dec.wait(timeout=60)
+        # ---- pass A: decode + AI, store changed sub-rectangles only.
+        # Decode in-process with OpenCV: an ffmpeg decoder child added
+        # ~80-120MB PSS on top of the AI peak and OOM-killed the
+        # 512MB container. Fall back to ffmpeg if OpenCV cannot read
+        # the file at the probed size.
+        cap = cv2.VideoCapture(path)
         try:
-            enc.stdin.close()
-        except BrokenPipeError:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
             pass
-    enc_err = enc.stderr.read().decode(errors="replace")
-    if enc.wait(timeout=600) != 0 or frames == 0:
-        raise ValueError("Video ban nahi saki. " + enc_err[-300:])
-    # Quality lock guard: never hand back a truncated video as "done".
-    # On a weak free host the decoder/encoder can die mid-stream; if we
-    # processed far fewer frames than the video has, fail honestly.
-    if total and frames < total * 0.9:
-        raise ValueError(
-            "Server kamzor hai, video poori saaf nahi ho saki "
-            f"({frames}/{total} frame). Chhoti video try karo.")
+        use_cv = cap.isOpened() and \
+            int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) == W and \
+            int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == H
+        if use_cv:
+            try:
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    while True:
+                        ok, frame = cap.read()
+                        if not ok:
+                            break
+                        blended = cleaner.clean_crop(frame)
+                        fh.write(blended[sy0:sy1, sx0:sx1].tobytes())
+                        frames += 1
+                        if progress_cb and total and frames % 5 == 0:
+                            progress_cb(min(80, int(frames * 80 / total)))
+            finally:
+                cap.release()
+        else:
+            cap.release()
+            dec = _decoder(path)
+            try:
+                with os.fdopen(tmp_fd, "wb") as fh:
+                    while True:
+                        raw = _read_frame(dec, frame_bytes)
+                        if raw is None:
+                            break
+                        frame = np.frombuffer(raw, np.uint8).reshape(H, W, 3)
+                        blended = cleaner.clean_crop(frame)
+                        fh.write(blended[sy0:sy1, sx0:sx1].tobytes())
+                        frames += 1
+                        if progress_cb and total and frames % 5 == 0:
+                            progress_cb(min(80, int(frames * 80 / total)))
+            finally:
+                dec.stdout.close()
+                dec.wait(timeout=60)
+        # Quality lock guard: never hand back a truncated video.
+        if frames == 0 or (total and frames < total * 0.9):
+            raise ValueError(
+                "Server kamzor hai, video poori saaf nahi ho saki "
+                f"({frames}/{total} frame). Chhoti video try karo.")
+        del cleaner, mask
+        _unload_ai_session()
+        # ---- pass B: decode again + composite + encode (AI idle)
+        enc_cmd = ["ffmpeg", "-v", "error", "-y",
+                   "-f", "rawvideo", "-pix_fmt", "bgr24",
+                   "-s", f"{W}x{H}", "-r", f"{fps:.6f}", "-i", "-",
+                   "-i", path,
+                   "-map", "0:v:0"]
+        if info["has_audio"]:
+            enc_cmd += ["-map", "1:a:0", "-c:a", "copy"]
+        enc_cmd += ["-c:v", "libx264", "-crf", CRF, "-preset", PRESET,
+                    # low-RAM encoder settings (measured 145MB -> 95MB;
+                    # CRF unchanged, file a bit larger)
+                    "-x264-params",
+                    "threads=1:rc-lookahead=0:sync-lookahead=0:ref=1:"
+                    "bframes=0:aq-mode=0",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+        if info["duration"] > 0:
+            enc_cmd += ["-t", f"{info['duration']:.3f}"]
+        enc_cmd.append(out)
+        dec = _decoder(path)
+        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE,
+                               stderr=subprocess.PIPE)
+        written = 0
+        try:
+            with open(tmp_path, "rb") as fh:
+                while True:
+                    raw = _read_frame(dec, frame_bytes)
+                    sub = fh.read(sub_bytes)
+                    if raw is None or len(sub) < sub_bytes:
+                        break
+                    frame = np.frombuffer(raw, np.uint8).reshape(
+                        H, W, 3).copy()
+                    frame[crop_box[1] + sy0:crop_box[1] + sy1,
+                          crop_box[0] + sx0:crop_box[0] + sx1] = \
+                        np.frombuffer(sub, np.uint8).reshape(
+                            sy1 - sy0, sx1 - sx0, 3)
+                    enc.stdin.write(frame.tobytes())
+                    written += 1
+                    if progress_cb and total and written % 10 == 0:
+                        progress_cb(min(99, 80 + int(written * 20 / total)))
+        finally:
+            dec.stdout.close()
+            dec.wait(timeout=60)
+            try:
+                enc.stdin.close()
+            except BrokenPipeError:
+                pass
+        enc_err = enc.stderr.read().decode(errors="replace")
+        if enc.wait(timeout=600) != 0 or written < frames * 0.9:
+            raise ValueError("Video ban nahi saki. " + enc_err[-300:])
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
     if progress_cb:
         progress_cb(100)
     return frames
-
 
 def process_photo(path, out, x, y, w, h, auto):
     img = cv2.imread(path, cv2.IMREAD_COLOR)
