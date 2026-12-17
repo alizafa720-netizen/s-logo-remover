@@ -16,10 +16,24 @@ Engine (v2, after cheena rejected the blur patch on his real video):
    a hand crossing the box stays sharp and original.
 2. MI-GAN AI inpainting (ONNX, 28MB model downloaded once at runtime)
    fills the logo area with reconstructed texture/structure instead
-   of the old OpenCV blur. It runs on keyframes only (every
-   AI_KEYFRAME_EVERY frames); in between, the fill is warped along
-   optical flow. OpenCV Telea/NS+Laplace remains as fallback if the
-   model cannot download/load. See README.md for honest limits.
+   of the old OpenCV blur. OpenCV Telea/NS+Laplace remains as
+   fallback if the model cannot download/load.
+
+Speed (v3): the logo is static and usually the background behind it
+is too, so running the AI every 5 frames (30 runs for a 5s video,
+554s on the blitz free host) is waste. Instead the AI computes two
+plates ONCE from a reference frame: a background plate (logo +
+moving-object area both filled) and a full plate (logo filled,
+object reconstructed). Their difference inside the mask is the
+object segment (e.g. the arm behind the logo); each frame that
+segment is shifted to the object's current position (tracked from
+the context ring around the mask) over the background plate, and
+any object in FRONT of the logo keeps its original pixels. No
+optical flow, no per-keyframe AI. If the background itself changes
+(camera move / scene cut / lighting) the plates are recomputed;
+if it keeps changing (continuous pan), the cleaner falls back to
+the old per-keyframe AI + flow path. REUSE_FILL=0 forces the old
+path. See README.md for measured numbers and honest limits.
 """
 import gc
 import hashlib
@@ -66,6 +80,9 @@ AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "5")))
 # MI-GAN resizes internally to 512, so a bigger input mostly costs
 # RAM/time, not quality. 384 keeps texture detail on the fill.
 AI_MAX_DIM = max(128, int(os.environ.get("AI_MAX_DIM", "384")))
+# Plate-reuse fast path (see module docstring). REUSE_FILL=0 forces
+# the old AI-every-keyframe path (rollback / A-B measurement).
+REUSE_FILL = os.environ.get("REUSE_FILL", "1") != "0"
 MODEL_URL = os.environ.get(
     "MODEL_URL",
     "https://huggingface.co/andraniksargsyan/migan/resolve/main/"
@@ -300,14 +317,24 @@ def inpaint_crop(crop, mask):
         return inpaint_crop_opencv(crop, mask)
 
 
-def static_logo_mask(path, crop_box, box, samples=24):
-    """Pixels inside the user box that never change across sampled
-    frames = the logo itself. Pixels that change (a hand/object
-    moving through the box) must stay original — filling the whole
-    box is what blurred cheena's hand. Streaming Welford variance on
-    the crop only (low RAM). Returns a mask in crop coordinates, or
-    None to fall back to the full box (static scene / animated logo
-    / too few frames)."""
+def analyze_samples(path, crop_box, box, samples=24):
+    """Sample frames across the video and analyse the crop around
+    the box. Returns a dict with:
+    - mask: static-logo mask in crop coords (pixels inside the box
+      that never change = the logo; changing pixels are a hand /
+      object and must stay original), or None for full-box fill.
+    - median: per-pixel median crop (logo + static background,
+      transient objects removed) — the template frames are compared
+      against to track the moving object and detect background
+      change.
+    - dynamic: pixels that change across samples (object path).
+    - moving_bg: True when the background itself moves in most
+      sample pairs (continuous pan) — plate reuse is unsafe then.
+    - ref_crop / ref_index: a representative sampled crop (object
+      near its median position) to compute the AI plates from.
+    Returns None when too few frames could be sampled.
+    Short videos are sampled by sequential decode (cheaper than 24
+    seeks, measured 1.1s vs 5.2s locally); long ones by seeking."""
     cx0, cy0, cx1, cy1 = crop_box
     x0, y0, x1, y1 = box
     cap = cv2.VideoCapture(path)
@@ -315,56 +342,198 @@ def static_logo_mask(path, crop_box, box, samples=24):
     if total < 6:
         cap.release()
         return None
+    wanted = [int(total * (i + 0.5) / samples) for i in range(samples)]
+    cw, ch = cx1 - cx0, cy1 - cy0
+    # Cap stored sample memory (~10MB): median/stats tolerate
+    # downscaling; the reference crop is re-read at full size.
+    factor = 1
+    while cw * ch * 3 * samples // (factor * factor) > 10_000_000:
+        factor *= 2
+    small, indices, grays = [], [], []
     mean = m2 = None
     count = 0
-    for i in range(samples):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * (i + 0.5) / samples))
-        ok, frame = cap.read()
-        if not ok:
-            continue
-        crop = frame[cy0:cy1, cx0:cx1].astype(np.float32)
+
+    def take(frame, idx):
+        nonlocal mean, m2, count
+        crop = frame[cy0:cy1, cx0:cx1]
+        if crop.shape[0] != ch or crop.shape[1] != cw:
+            return
+        grays.append(cv2.resize(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), None,
+            fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA))
+        small.append(cv2.resize(crop, (cw // factor, ch // factor),
+                                interpolation=cv2.INTER_AREA)
+                     if factor > 1 else crop.copy())
+        indices.append(idx)
+        f = crop.astype(np.float32)
         count += 1
         if mean is None:
-            mean = crop.copy()
-            m2 = np.zeros_like(crop)
+            mean = f.copy()
+            m2 = np.zeros_like(f)
         else:
-            delta = crop - mean
+            delta = f - mean
             mean += delta / count
-            m2 += delta * (crop - mean)
-    cap.release()
+            m2 += delta * (f - mean)
+
+    if total <= 900:  # sequential decode beats seeking here
+        want = set(wanted)
+        idx = 0
+        while idx < total:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx in want:
+                take(frame, idx)
+            idx += 1
+    else:
+        for idx in wanted:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frame = cap.read()
+            if ok:
+                take(frame, idx)
     if count < 6 or mean is None:
+        cap.release()
         return None
     std = np.sqrt(m2 / count).max(axis=2)
-    mask = np.zeros(std.shape, np.uint8)
+    del mean, m2
     region = np.zeros(std.shape, bool)
     region[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0] = True
     static = (std < 10) & region
     frac = static.sum() / max(1, region.sum())
-    if frac < 0.05 or frac > 0.97:
-        return None  # nothing separable; full-box AI fill is safer
-    mask[static] = 255
-    # Close compression-artifact holes, then grow a few px so the
-    # logo's edge/outline is fully inside the mask (a faint rectangle
-    # outline remained without this in testing).
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-    mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
-    mask[~region] = 0
-    return mask
+    mask = None
+    if 0.05 <= frac <= 0.97:
+        mask = np.zeros(std.shape, np.uint8)
+        mask[static] = 255
+        # Close compression-artifact holes, then grow a few px so
+        # the logo's edge/outline is fully inside the mask (a faint
+        # rectangle outline remained without this in testing).
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
+                                np.ones((7, 7), np.uint8))
+        mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+        mask[~region] = 0
+    if mask is None:  # full-box fill; ring is the context margin
+        eff_mask = np.zeros(std.shape, np.uint8)
+        eff_mask[region] = 255
+    else:
+        eff_mask = mask
+    ring = cv2.dilate(eff_mask, np.ones((9, 9), np.uint8)) == 0
+    dynamic = std > 12
+    # Median template + sample-pair background motion, on the
+    # (possibly downscaled) stored samples.
+    stack = np.stack(small)
+    median_small = np.median(stack, axis=0).astype(np.uint8)
+    median = cv2.resize(median_small, (cw, ch),
+                        interpolation=cv2.INTER_LINEAR) \
+        if factor > 1 else median_small
+    ring_small = cv2.resize(ring.astype(np.uint8),
+                            (median_small.shape[1], median_small.shape[0]),
+                            interpolation=cv2.INTER_NEAREST) > 0
+    pair_median, pair_changed = [], []
+    for i in range(1, len(small)):
+        d = np.abs(small[i].astype(np.int16)
+                   - small[i - 1].astype(np.int16)).max(axis=2)
+        if ring_small.sum() > 50:
+            pair_median.append(float(np.median(d[ring_small])))
+            pair_changed.append(float((d[ring_small] > 25).mean()))
+    moving_bg = False
+    if len(pair_median) >= 4:
+        moving_bg = (float(np.median(pair_median)) > 9 or
+                     float(np.mean([c > 0.35 for c in pair_changed])) >= 0.5)
+    # Camera-motion check: phase correlation between sampled full
+    # frames. Diff stats cannot separate a panning background from
+    # a moving arm (measured); a consistent global shift can.
+    if not moving_bg and len(grays) >= 6:
+        shifts = []
+        win = cv2.createHanningWindow(grays[0].shape[::-1], cv2.CV_32F)
+        for i in range(1, len(grays)):
+            try:
+                (sx, sy), resp = cv2.phaseCorrelate(
+                    grays[i - 1].astype(np.float32),
+                    grays[i].astype(np.float32), win)
+            except cv2.error:
+                continue
+            if resp > 0.25:
+                shifts.append((abs(sx) + abs(sy)) * 4)  # full-res px
+        if len(shifts) >= 4 and float(np.median(shifts)) > 6:
+            moving_bg = True
+    # Reference sample: object near its median ring position with
+    # near-maximal visible area, so the extracted object segment is
+    # whole. No object -> middle sample.
+    dyn_small = cv2.resize(dynamic.astype(np.uint8),
+                           (median_small.shape[1], median_small.shape[0]),
+                           interpolation=cv2.INTER_NEAREST) > 0
+    dyn_small = cv2.dilate(dyn_small.astype(np.uint8),
+                           np.ones((5, 5), np.uint8)) > 0
+    stats = []
+    for s in small:
+        d = np.abs(s.astype(np.int16)
+                   - median_small.astype(np.int16)).max(axis=2)
+        a = (d > 25) & ring_small & dyn_small
+        ys, xs = np.where(a)
+        stats.append((len(xs),
+                      float(xs.mean()) if len(xs) else 0.0,
+                      float(ys.mean()) if len(ys) else 0.0))
+    max_area = max(s[0] for s in stats)
+    if max_area < 0.002 * max(1, ring_small.sum()):
+        ref_i = len(small) // 2
+    else:
+        # Object nearest the mask centre: the segment extracted
+        # there is whole (not clipped by the mask edge), so it can
+        # be shifted cleanly to other positions.
+        ys, xs = np.where(eff_mask > 0)
+        mcx = float(xs.mean()) / factor / 2 if len(xs) else 0.0
+        mcy = float(ys.mean()) / factor / 2 if len(ys) else 0.0
+        # stats centroids are in stored-sample coords; when factor
+        # is 1 they are full-res, so scale mask centre to match.
+        mcx = float(xs.mean()) / factor if len(xs) else 0.0
+        mcy = float(ys.mean()) / factor if len(ys) else 0.0
+        ref_i = min((i for i, s in enumerate(stats)
+                     if s[0] >= 0.6 * max_area),
+                    key=lambda i: (stats[i][1] - mcx) ** 2
+                    + (stats[i][2] - mcy) ** 2)
+    ref_index = indices[ref_i]
+    cap.set(cv2.CAP_PROP_POS_FRAMES, ref_index)
+    ok, frame = cap.read()
+    cap.release()
+    if ok and frame.shape[0] >= cy1 and frame.shape[1] >= cx1:
+        ref_crop = frame[cy0:cy1, cx0:cx1].copy()
+    else:
+        ref_crop = cv2.resize(small[ref_i], (cw, ch),
+                              interpolation=cv2.INTER_LINEAR)
+    return {"mask": mask, "median": median, "dynamic": dynamic,
+            "std": std,
+            "ring": ring, "moving_bg": moving_bg,
+            "ref_crop": ref_crop, "ref_index": ref_index,
+            "samples": count}
+
+
+def static_logo_mask(path, crop_box, box, samples=24):
+    """Back-compat wrapper: only the static-logo mask."""
+    a = analyze_samples(path, crop_box, box, samples)
+    return a["mask"] if a else None
 
 
 class BoxCleaner:
-    """Cleans one fixed box across frames. AI inpainting runs on
-    keyframes; between them the fill is warped along optical flow.
-    Only mask pixels change — with a static-logo mask, moving
-    objects inside the box remain untouched original pixels."""
+    """Cleans one fixed box across frames. Only mask pixels change.
 
-    def __init__(self, W, H, box, mask_override=None):
+    Fast path (plate reuse, when analysis says the background is
+    static): AI runs once or twice total to build a background
+    plate + object segment (see module docstring); each frame the
+    segment is shifted to the object's tracked position. Objects
+    in front of the logo keep original pixels. Background change
+    triggers a plate recompute; repeated triggers (continuous
+    camera/background motion) fall back to the legacy path: AI on
+    keyframes (every AI_KEYFRAME_EVERY frames), optical-flow warp
+    in between."""
+
+    def __init__(self, W, H, box, mask_override=None, analysis=None):
         self.W, self.H = W, H
         self.x0, self.y0, self.x1, self.y1 = box
         m = 56  # context margin around the box for the inpaint engine
         self.cx0, self.cy0 = max(0, self.x0 - m), max(0, self.y0 - m)
         self.cx1, self.cy1 = min(W, self.x1 + m), min(H, self.y1 + m)
         cw, ch = self.cx1 - self.cx0, self.cy1 - self.cy0
+        self.cw, self.ch = cw, ch
         # With a static-logo mask, the AI fills ONLY the never-changing
         # logo pixels; dynamic pixels inside the box (the moving hand)
         # keep their original pixels. (Filling the full box and
@@ -389,17 +558,288 @@ class BoxCleaner:
         else:
             self.sx0, self.sy0, self.sx1, self.sy1 = 0, 0, cw, ch
         self._grid = None
-        alpha_mask = mask
         # feather only the mask edge so the seam disappears
-        self.alpha = cv2.GaussianBlur(alpha_mask, (0, 0), 1.2).astype(np.float32) / 255.0
+        self.alpha = cv2.GaussianBlur(mask, (0, 0), 1.2).astype(
+            np.float32) / 255.0
         self.alpha3 = self.alpha[:, :, None]
         self.prev_clean = None
         self.prev_gray = None
         self.frame_no = 0
+        self.ai_runs = 0
+        self.recomputes = 0
+        self.mode = "legacy"
+        self._analysis = analysis
+        if (REUSE_FILL and analysis is not None
+                and not analysis["moving_bg"]
+                and analysis["median"].shape[:2] == (ch, cw)):
+            self.mode = "reuse"
+            self._median = analysis["median"]
+            self._ring = analysis["ring"]
+            self._dynamic = analysis["dynamic"]
+            # Downsampled (x2) copies for cheap per-frame statistics.
+            self._median_s = self._median[::2, ::2].astype(np.int16)
+            self._ring_s = self._ring[::2, ::2]
+            dyn = cv2.dilate(self._dynamic.astype(np.uint8),
+                             np.ones((3, 3), np.uint8)) > 0
+            self._dyn_s = dyn[::2, ::2]
+            # Static ring pixels (never change in samples):
+            # background-change evidence a moving object cannot
+            # explain. No dilation — a sweeping object path plus
+            # dilation can cover the whole ring (measured).
+            std = analysis.get("std")
+            if std is not None and std.shape == (ch, cw):
+                self._static_ring_s = self._ring_s & (std[::2, ::2] < 8)
+            else:
+                self._static_ring_s = self._ring_s & ~self._dyn_s
+            self._bg_template_s = None
+            # Mask bbox + boundary strips: the object interval where
+            # it crosses the mask edge is what the shifted segment
+            # must line up with, so track position there directly.
+            ys, xs = np.where(mask > 0)
+            self._mask_bbox = (int(xs.min()), int(ys.min()),
+                               int(xs.max()) + 1, int(ys.max()) + 1) \
+                if len(xs) else (0, 0, cw, ch)
+            self._last_plate_frame = -10 ** 9
+            self._short_recomputes = 0
+            self._compute_plates(analysis["ref_crop"])
 
-    def clean_crop(self, frame):
-        """Return the blended crop only (no full-frame copy)."""
-        crop = frame[self.cy0:self.cy1, self.cx0:self.cx1]
+    # ------------------------------------------------ plate reuse
+    def _object_mask_s(self, crop_s, template_s=None):
+        """Moving-object pixels in the context ring (downsampled):
+        where the frame differs from the background template inside
+        the known object path. The background template (AI plate
+        with the object removed) avoids the median template's
+        ghost: wood where the median shows the object would
+        otherwise count as object too."""
+        template_s = self._bg_template_s if template_s is None \
+            else template_s
+        if template_s is None:
+            template_s = self._median_s
+        d = np.abs(crop_s - template_s).max(axis=2)
+        return (d > 30) & self._ring_s & self._dyn_s
+
+    def _object_stats(self, crop_s, template_s=None):
+        a = self._object_mask_s(crop_s, template_s)
+        ys, xs = np.where(a)
+        if not len(xs):
+            return 0, 0.0, 0.0, a
+        return len(xs), float(xs.mean()), float(ys.mean()), a
+
+    def _strip_centres(self, crop):
+        """Object interval centre/width where it crosses each mask
+        edge (full-res coords). Returns dict edge -> (centre,
+        width) or None per edge. This is the alignment that
+        matters: the shifted segment must meet the object exactly
+        at the mask boundary."""
+        if self._bg_template_s is None:
+            return {}
+        # Full-res object mask in ring only (crop is small).
+        d = np.abs(crop.astype(np.int16)
+                   - self._bg_template.astype(np.int16)).max(axis=2)
+        a = (d > 30) & self._ring & \
+            (cv2.dilate(self._dynamic.astype(np.uint8),
+                        np.ones((3, 3), np.uint8)) > 0)
+        x0, y0, x1, y1 = self._mask_bbox
+        strips = {
+            "top": a[max(0, y0 - 14):max(0, y0 - 2), :],
+            "bottom": a[y1 + 2:y1 + 14, :],
+            "left": a[:, max(0, x0 - 14):max(0, x0 - 2)],
+            "right": a[:, x1 + 2:x1 + 14],
+        }
+        out = {}
+        for edge, strip in strips.items():
+            if strip.size == 0:
+                continue
+            cols = strip.sum(axis=0) if edge in ("top", "bottom") \
+                else strip.sum(axis=1)
+            depth = strip.shape[0] if edge in ("top", "bottom") \
+                else strip.shape[1]
+            hit = np.where(cols >= max(3, depth // 2))[0]
+            if len(hit) >= 4:
+                out[edge] = (float(hit.mean()),
+                             float(hit.max() - hit.min() + 1))
+        return out
+
+    def _compute_plates(self, ref_crop):
+        """Two AI runs (one if nothing moves): full plate P (logo
+        filled, object reconstructed behind it) and background
+        plate B (logo + object at its reference position filled,
+        object gone). The object segment is where P and B differ
+        inside the mask."""
+        plate = inpaint_crop(ref_crop, self.mask)
+        self.ai_runs += 1
+        ref_s = ref_crop[::2, ::2].astype(np.int16)
+        # Object at its reference position (vs median template),
+        # upscaled to full res for the background-plate mask. Only
+        # the reference position is masked, not the whole object
+        # path — masking the whole path leaves the AI almost no
+        # real background context (measured: path = 70% of crop).
+        obj_s = self._object_mask_s(ref_s, template_s=self._median_s)
+        dyn_ring = self._dynamic & self._ring
+        if dyn_ring.sum() > 0.002 * self.cw * self.ch and obj_s.any():
+            obj_full = cv2.resize(obj_s.astype(np.uint8),
+                                  (self.cw, self.ch),
+                                  interpolation=cv2.INTER_NEAREST) > 0
+            mask2 = self.mask.copy()
+            grown = cv2.dilate(obj_full.astype(np.uint8),
+                               np.ones((15, 15), np.uint8)) > 0
+            mask2[grown] = 255
+            bg_full = inpaint_crop(ref_crop, mask2)
+            self.ai_runs += 1
+            self._bg_template = bg_full
+            self._bg_template_s = bg_full[::2, ::2].astype(np.int16)
+            bg = bg_full.copy()
+            bg[self.mask == 0] = ref_crop[self.mask == 0]
+            diff = np.abs(plate.astype(np.int16)
+                          - bg.astype(np.int16)).max(axis=2)
+            seg = ((diff > 18) & (self.mask > 0)).astype(np.uint8) * 255
+            seg = cv2.morphologyEx(seg, cv2.MORPH_CLOSE,
+                                   np.ones((9, 9), np.uint8))
+            seg = cv2.morphologyEx(seg, cv2.MORPH_OPEN,
+                                   np.ones((5, 5), np.uint8))
+            seg[self.mask == 0] = 0
+            # Keep only the largest component (the object segment);
+            # small AI artifacts elsewhere in the plate would
+            # otherwise shift around with it (measured white blob).
+            n, lab, stats_cc, _ = cv2.connectedComponentsWithStats(
+                (seg > 0).astype(np.uint8), 8)
+            if n > 2:
+                biggest = 1 + int(np.argmax(stats_cc[1:, cv2.CC_STAT_AREA]))
+                seg[lab != biggest] = 0
+        else:
+            bg, seg = plate, np.zeros(self.mask.shape, np.uint8)
+            self._bg_template = ref_crop
+            self._bg_template_s = ref_s
+        self._bg_plate = bg
+        self._seg_rgb = plate
+        self._seg_alpha = cv2.GaussianBlur(seg, (0, 0), 1.2).astype(
+            np.float32) / 255.0
+        self._seg_area = int((seg > 0).sum())
+        area, cx, cy, ref_obj_mask = self._object_stats(ref_s)
+        self._ref_obj = (area, cx, cy)
+        self._ref_obj_mask_s = cv2.dilate(
+            ref_obj_mask.astype(np.uint8),
+            np.ones((7, 7), np.uint8)) > 0
+        self._ref_strips = self._strip_centres(ref_crop)
+        self._ref_crop_s = ref_s
+        self._last_plate_frame = self.frame_no
+        # AI idle until a recompute is triggered: unload so the
+        # streaming pass runs at low RAM (reload is <1s, model file
+        # stays cached). Legacy mode keeps the session loaded.
+        _unload_ai_session()
+
+    def _plate_stale(self, crop_s, obj, strips):
+        """Decide whether the plates no longer match this frame:
+        background changed (static ring pixels differ from the
+        reference), or the object changed shape/entered so the
+        extracted segment no longer represents it."""
+        d = np.abs(crop_s - self._ref_crop_s).max(axis=2)
+        if self._static_ring_s.sum() >= 100:
+            ring_d = d[self._static_ring_s]
+            if float(np.median(ring_d)) > 12 or \
+                    float((ring_d > 25).mean()) > 0.35:
+                return True  # camera move / scene cut / lighting
+        else:
+            # No truly static ring (grain + sweeping object):
+            # compare ring pixels outside both object positions.
+            keep = self._ring_s & ~obj[3] & ~self._ref_obj_mask_s
+            if keep.sum() >= 100:
+                ring_d = d[keep]
+                if float(np.median(ring_d)) > 12 or \
+                        float((ring_d > 25).mean()) > 0.35:
+                    return True
+        area, cx, cy, _ = obj
+        ref_area = self._ref_obj[0]
+        ring_area = max(1, int(self._ring_s.sum()))
+        if ref_area < 0.002 * ring_area:
+            # No object at plate time; one arriving needs a segment
+            # extracted from a frame that has it.
+            return area > 0.01 * ring_area and self._seg_area == 0
+        # Object interval width at the mask edge changed a lot:
+        # the segment shape no longer fits the object.
+        for edge, (centre, width) in strips.items():
+            ref = self._ref_strips.get(edge)
+            if ref and width > 1.45 * ref[1] and width > 12:
+                return True  # grew; shrink is usually edge clipping
+        return False
+
+    def _clean_reuse(self, crop):
+        crop_s = crop[::2, ::2].astype(np.int16)
+        obj = self._object_stats(crop_s)
+        strips = self._strip_centres(crop)
+        if self._plate_stale(crop_s, obj, strips):
+            gap = self.frame_no - self._last_plate_frame
+            self._short_recomputes = self._short_recomputes + 1 \
+                if gap < 20 else 0
+            if self._short_recomputes >= 2:
+                # Background/object keeps changing: plate reuse is
+                # the wrong tool. Legacy AI keyframes from here.
+                self.mode = "legacy"
+                self.prev_clean = None
+                return self._clean_legacy(crop)
+            self.recomputes += 1
+            # New reference: this frame. Median template follows the
+            # new background so tracking stays meaningful; the logo
+            # inside the mask is unchanged by a scene change.
+            self._median = crop.copy()
+            self._median_s = crop_s.copy()
+            self._compute_plates(crop)
+            obj = self._object_stats(crop_s)
+            strips = self._strip_centres(crop)
+        area, cx, cy, _ = obj
+        ref_area, ref_cx, ref_cy = self._ref_obj
+        # Segment shift: prefer mask-edge strip centres (exact
+        # boundary alignment); fall back to ring centroid.
+        dx = dy = None
+        for edge in ("top", "bottom"):
+            if edge in strips and edge in self._ref_strips:
+                v = strips[edge][0] - self._ref_strips[edge][0]
+                dx = v if dx is None else (dx + v) / 2
+        for edge in ("left", "right"):
+            if edge in strips and edge in self._ref_strips:
+                v = strips[edge][0] - self._ref_strips[edge][0]
+                dy = v if dy is None else (dy + v) / 2
+        # Object crossing top/bottom moves horizontally (dy=0) and
+        # vice versa; centroid shift only when no edge is crossed.
+        if dx is None and dy is None:
+            dx = (cx - ref_cx) * 2 if area > 0 and ref_area > 0 else 0.0
+            dy = (cy - ref_cy) * 2 if area > 0 and ref_area > 0 else 0.0
+        elif dx is None:
+            dx = 0.0
+        elif dy is None:
+            dy = 0.0
+        dx = float(np.clip(dx, -self.cw, self.cw))
+        dy = float(np.clip(dy, -self.ch, self.ch))
+        fill = self._bg_plate.astype(np.float32)
+        if self._seg_area and (strips or area > 0):
+            shift = np.float32([[1, 0, dx], [0, 1, dy]])
+            seg_rgb = cv2.warpAffine(self._seg_rgb, shift,
+                                     (self.cw, self.ch),
+                                     flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT)
+            seg_a = cv2.warpAffine(self._seg_alpha, shift,
+                                   (self.cw, self.ch),
+                                   flags=cv2.INTER_LINEAR,
+                                   borderMode=cv2.BORDER_CONSTANT)
+            a3 = seg_a[:, :, None]
+            fill = seg_rgb.astype(np.float32) * a3 + fill * (1 - a3)
+        # Object in FRONT of the logo: pixels inside the mask that
+        # no longer look like the logo template are original object
+        # pixels and must stay untouched (never blurred/filled).
+        d = np.abs(crop.astype(np.int16)
+                   - self._median.astype(np.int16)).max(axis=2)
+        front = ((d > 28) & (self.mask > 0)).astype(np.uint8) * 255
+        if front.any():
+            fa = cv2.GaussianBlur(front, (0, 0), 1.0).astype(
+                np.float32) / 255.0
+            fa3 = fa[:, :, None]
+            fill = crop.astype(np.float32) * fa3 + fill * (1 - fa3)
+        blended = fill * self.alpha3 + \
+            crop.astype(np.float32) * (1 - self.alpha3)
+        return blended.astype(np.uint8)
+
+    # ------------------------------------------------ legacy path
+    def _clean_legacy(self, crop):
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         warped = None
         if self.prev_clean is not None:
@@ -422,17 +862,26 @@ class BoxCleaner:
                     or self.frame_no % AI_KEYFRAME_EVERY == 0)
         if keyframe:
             filled = inpaint_crop(crop, self.mask)
+            self.ai_runs += 1
         else:
             filled = warped
             keep = self.mask == 0
             filled[keep] = crop[keep]
         self.prev_clean = filled.copy()
         self.prev_gray = gray
-        self.frame_no += 1
-        region = crop.astype(np.float32)
         blended = filled.astype(np.float32) * self.alpha3 + \
-            region * (1 - self.alpha3)
+            crop.astype(np.float32) * (1 - self.alpha3)
         return blended.astype(np.uint8)
+
+    def clean_crop(self, frame):
+        """Return the blended crop only (no full-frame copy)."""
+        crop = frame[self.cy0:self.cy1, self.cx0:self.cx1]
+        if self.mode == "reuse":
+            out = self._clean_reuse(crop)
+        else:
+            out = self._clean_legacy(crop)
+        self.frame_no += 1
+        return out
 
     def clean(self, frame):
         blended = self.clean_crop(frame)
@@ -542,38 +991,148 @@ def _malloc_trim():
         pass
 
 
-def process_video(path, out, info, box, progress_cb=None):
+def _encode_args(info, out):
+    cmd = ["-c:v", "libx264", "-crf", CRF, "-preset", PRESET,
+           # low-RAM encoder settings (measured 145MB -> 95MB;
+           # CRF unchanged, file a bit larger)
+           "-x264-params",
+           "threads=1:rc-lookahead=0:sync-lookahead=0:ref=1:"
+           "bframes=0:aq-mode=0",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    if info["duration"] > 0:
+        cmd += ["-t", f"{info['duration']:.3f}"]
+    cmd.append(out)
+    return cmd
+
+
+def _pass_b_overlay(path, out, info, tmp_path, sub_w, sub_h,
+                    ox, oy, frames, progress_cb):
+    """Encode pass via ffmpeg overlay: original video + the stored
+    cleaned sub-rectangles as a raw stream, composited inside
+    ffmpeg. No python per-frame full-frame copy/pipe (that was a
+    second full decode in python). Audio copied. Returns encoded
+    frame count, or None on failure (caller falls back)."""
+    fps = info["fps"]
+    cmd = ["ffmpeg", "-v", "error", "-y", "-progress", "pipe:1",
+           "-i", path,
+           "-f", "rawvideo", "-pix_fmt", "bgr24",
+           "-s", f"{sub_w}x{sub_h}", "-r", f"{fps:.6f}", "-i", tmp_path,
+           "-filter_complex",
+           f"[0:v][1:v]overlay={ox}:{oy}:eof_action=endall[v]",
+           "-map", "[v]"]
+    if info["has_audio"]:
+        cmd += ["-map", "0:a:0", "-c:a", "copy"]
+    cmd += _encode_args(info, out)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    written = 0
+    tail = []
+    try:
+        for line in proc.stdout:
+            tail.append(line)
+            if len(tail) > 20:
+                tail.pop(0)
+            if line.startswith("frame="):
+                try:
+                    written = int(line.split("=", 1)[1])
+                except ValueError:
+                    pass
+                if progress_cb and frames:
+                    progress_cb(min(99, 55 + int(written * 44 / frames)))
+        rc = proc.wait(timeout=900)
+    except Exception:
+        proc.kill()
+        return None
+    if rc != 0 or written < frames * 0.9:
+        return None
+    return written
+
+
+def _pass_b_python(path, out, info, tmp_path, crop_box, sub,
+                   frames, progress_cb):
+    """Fallback encode pass: ffmpeg decode -> python composite ->
+    ffmpeg encode. Slower, kept only if the overlay pass fails."""
+    W, H, fps = info["w"], info["h"], info["fps"]
+    sx0, sy0, sx1, sy1 = sub
+    sub_bytes = (sx1 - sx0) * (sy1 - sy0) * 3
+    frame_bytes = W * H * 3
+    enc_cmd = ["ffmpeg", "-v", "error", "-y",
+               "-f", "rawvideo", "-pix_fmt", "bgr24",
+               "-s", f"{W}x{H}", "-r", f"{fps:.6f}", "-i", "-",
+               "-i", path, "-map", "0:v:0"]
+    if info["has_audio"]:
+        enc_cmd += ["-map", "1:a:0", "-c:a", "copy"]
+    enc_cmd += _encode_args(info, out)
+    dec = _decoder(path)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE,
+                           stderr=subprocess.PIPE)
+    written = 0
+    try:
+        with open(tmp_path, "rb") as fh:
+            while True:
+                raw = _read_frame(dec, frame_bytes)
+                chunk = fh.read(sub_bytes)
+                if raw is None or len(chunk) < sub_bytes:
+                    break
+                frame = np.frombuffer(raw, np.uint8).reshape(
+                    H, W, 3).copy()
+                frame[crop_box[1] + sy0:crop_box[1] + sy1,
+                      crop_box[0] + sx0:crop_box[0] + sx1] = \
+                    np.frombuffer(chunk, np.uint8).reshape(
+                        sy1 - sy0, sx1 - sx0, 3)
+                enc.stdin.write(frame.tobytes())
+                written += 1
+                if progress_cb and frames and written % 10 == 0:
+                    progress_cb(min(99, 55 + int(written * 44 / frames)))
+    finally:
+        dec.stdout.close()
+        dec.wait(timeout=60)
+        try:
+            enc.stdin.close()
+        except BrokenPipeError:
+            pass
+    enc_err = enc.stderr.read().decode(errors="replace")
+    if enc.wait(timeout=900) != 0 or written < frames * 0.9:
+        raise ValueError("Video ban nahi saki. " + enc_err[-300:])
+    return written
+
+
+def process_video(path, out, info, box, progress_cb=None, stats=None):
     """Clean the box from every frame. Quality lock lives here: original
     pixels outside the box, same resolution/fps/duration, audio copied.
     Returns frame count. Raises ValueError with a Roman Urdu message.
 
-    Two passes, for the 512MB free-host limit: pass A runs decoder +
-    AI and stores only the changed sub-rectangle of each frame in a
-    temp file; pass B re-decodes and encodes with the AI idle. Running
-    decoder + AI + encoder at once peaked ~814MB RSS and OOM-killed
-    the blitz.cloud container; sequential passes keep each phase
-    comfortably under the limit."""
+    Two passes, for the 512MB free-host limit: pass A decodes and
+    cleans, storing only the changed sub-rectangle of each frame in
+    a temp file; pass B composites + encodes with the AI idle.
+    Running decoder + AI + encoder at once peaked ~814MB RSS and
+    OOM-killed the blitz.cloud container; sequential passes keep
+    each phase comfortably under the limit. With plate reuse pass A
+    is mostly decode + cheap numpy; the AI runs once or twice."""
     W, H, fps = info["w"], info["h"], info["fps"]
     total = max(1, int(info["duration"] * fps)) if info["duration"] else 0
     frame_bytes = W * H * 3
-    # Static-pixel mask: fill only the never-changing logo pixels so a
-    # moving hand/object inside the box stays original and sharp.
     m = 56
     crop_box = (max(0, box[0] - m), max(0, box[1] - m),
                 min(W, box[2] + m), min(H, box[3] + m))
+    if progress_cb:
+        progress_cb(3)
     try:
-        mask = static_logo_mask(path, crop_box, box)
+        analysis = analyze_samples(path, crop_box, box)
     except Exception:
-        mask = None
-    cleaner = BoxCleaner(W, H, box, mask_override=mask)
+        analysis = None
+    mask = analysis["mask"] if analysis else None
+    cleaner = BoxCleaner(W, H, box, mask_override=mask,
+                         analysis=analysis)
+    if progress_cb:
+        progress_cb(8)
     sx0, sy0, sx1, sy1 = cleaner.sx0, cleaner.sy0, cleaner.sx1, cleaner.sy1
-    sub_bytes = (sx1 - sx0) * (sy1 - sy0) * 3
     tmp_fd, tmp_path = tempfile.mkstemp(prefix="slr-crops-",
                                          dir=os.path.dirname(
                                              os.path.abspath(out)))
     frames = 0
     try:
-        # ---- pass A: decode + AI, store changed sub-rectangles only.
+        # ---- pass A: decode + clean, store changed sub-rectangles.
         # Decode in-process with OpenCV: an ffmpeg decoder child added
         # ~80-120MB PSS on top of the AI peak and OOM-killed the
         # 512MB container. Fall back to ffmpeg if OpenCV cannot read
@@ -597,7 +1156,8 @@ def process_video(path, out, info, box, progress_cb=None):
                         fh.write(blended[sy0:sy1, sx0:sx1].tobytes())
                         frames += 1
                         if progress_cb and total and frames % 5 == 0:
-                            progress_cb(min(80, int(frames * 80 / total)))
+                            progress_cb(min(
+                                55, 8 + int(frames * 47 / total)))
             finally:
                 cap.release()
         else:
@@ -614,7 +1174,8 @@ def process_video(path, out, info, box, progress_cb=None):
                         fh.write(blended[sy0:sy1, sx0:sx1].tobytes())
                         frames += 1
                         if progress_cb and total and frames % 5 == 0:
-                            progress_cb(min(80, int(frames * 80 / total)))
+                            progress_cb(min(
+                                55, 8 + int(frames * 47 / total)))
             finally:
                 dec.stdout.close()
                 dec.wait(timeout=60)
@@ -623,57 +1184,25 @@ def process_video(path, out, info, box, progress_cb=None):
             raise ValueError(
                 "Server kamzor hai, video poori saaf nahi ho saki "
                 f"({frames}/{total} frame). Chhoti video try karo.")
-        del cleaner, mask
+        if stats is not None:
+            stats.update({"mode": cleaner.mode,
+                          "ai_runs": cleaner.ai_runs,
+                          "recomputes": cleaner.recomputes,
+                          "frames": frames})
+        del cleaner, mask, analysis
         _unload_ai_session()
-        # ---- pass B: decode again + composite + encode (AI idle)
-        enc_cmd = ["ffmpeg", "-v", "error", "-y",
-                   "-f", "rawvideo", "-pix_fmt", "bgr24",
-                   "-s", f"{W}x{H}", "-r", f"{fps:.6f}", "-i", "-",
-                   "-i", path,
-                   "-map", "0:v:0"]
-        if info["has_audio"]:
-            enc_cmd += ["-map", "1:a:0", "-c:a", "copy"]
-        enc_cmd += ["-c:v", "libx264", "-crf", CRF, "-preset", PRESET,
-                    # low-RAM encoder settings (measured 145MB -> 95MB;
-                    # CRF unchanged, file a bit larger)
-                    "-x264-params",
-                    "threads=1:rc-lookahead=0:sync-lookahead=0:ref=1:"
-                    "bframes=0:aq-mode=0",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-        if info["duration"] > 0:
-            enc_cmd += ["-t", f"{info['duration']:.3f}"]
-        enc_cmd.append(out)
-        dec = _decoder(path)
-        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE,
-                               stderr=subprocess.PIPE)
-        written = 0
-        try:
-            with open(tmp_path, "rb") as fh:
-                while True:
-                    raw = _read_frame(dec, frame_bytes)
-                    sub = fh.read(sub_bytes)
-                    if raw is None or len(sub) < sub_bytes:
-                        break
-                    frame = np.frombuffer(raw, np.uint8).reshape(
-                        H, W, 3).copy()
-                    frame[crop_box[1] + sy0:crop_box[1] + sy1,
-                          crop_box[0] + sx0:crop_box[0] + sx1] = \
-                        np.frombuffer(sub, np.uint8).reshape(
-                            sy1 - sy0, sx1 - sx0, 3)
-                    enc.stdin.write(frame.tobytes())
-                    written += 1
-                    if progress_cb and total and written % 10 == 0:
-                        progress_cb(min(99, 80 + int(written * 20 / total)))
-        finally:
-            dec.stdout.close()
-            dec.wait(timeout=60)
-            try:
-                enc.stdin.close()
-            except BrokenPipeError:
-                pass
-        enc_err = enc.stderr.read().decode(errors="replace")
-        if enc.wait(timeout=600) != 0 or written < frames * 0.9:
-            raise ValueError("Video ban nahi saki. " + enc_err[-300:])
+        # ---- pass B: composite + encode (AI idle)
+        written = _pass_b_overlay(
+            path, out, info, tmp_path, sx1 - sx0, sy1 - sy0,
+            crop_box[0] + sx0, crop_box[1] + sy0, frames, progress_cb)
+        if written is None:
+            written = _pass_b_python(
+                path, out, info, tmp_path, crop_box,
+                (sx0, sy0, sx1, sy1), frames, progress_cb)
+            if stats is not None:
+                stats["pass_b"] = "python-fallback"
+        elif stats is not None:
+            stats["pass_b"] = "ffmpeg-overlay"
     finally:
         try:
             os.remove(tmp_path)
@@ -682,6 +1211,7 @@ def process_video(path, out, info, box, progress_cb=None):
     if progress_cb:
         progress_cb(100)
     return frames
+
 
 def process_photo(path, out, x, y, w, h, auto):
     img = cv2.imread(path, cv2.IMREAD_COLOR)

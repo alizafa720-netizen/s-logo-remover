@@ -114,6 +114,62 @@ grain reconstructed; small AI artifact where the arm was fully
 hidden behind the opaque logo — that part is genuinely
 unrecoverable, the AI guesses skin there).
 
+## Speed v3 — plate reuse (2026-12-18)
+
+Live problem: realistic 5s 720x1280 video took **554s** on blitz
+free (AI every 5 frames = 30 MI-GAN runs; AI is ~98% of the cost,
+measured locally: one AI run ~9.4s on this throttled machine,
+encode 2.3s, decode 1.1s, flow 0.035s/frame).
+
+Fix: the logo is static and usually the background behind it is
+too. Sample 24 frames once (sequential decode for short videos),
+then compute two AI plates ONCE from a reference frame (object
+near mask centre): background plate (logo + object removed) and
+full plate (logo filled, object reconstructed). Their difference
+inside the mask is the object segment (arm behind the logo);
+each frame it is shifted to the object's current position,
+tracked at the mask-edge strips, over the background plate.
+Object in front of the logo keeps original pixels. No optical
+flow, no per-keyframe AI. Background change (static-ring diff /
+scene cut) recomputes plates; repeated triggers or detected
+camera motion (phase correlation on sampled full frames — diff
+stats cannot separate pan from a moving arm, measured) fall back
+to the old per-keyframe AI + flow path. `REUSE_FILL=0` forces
+the old path. Encode pass B now composites via ffmpeg overlay
+(no python per-frame full-frame copy), progress from ffmpeg.
+
+Measured (this machine, CPU-throttled — ratios matter, not
+absolute): realistic 5s video, box (446,1050,706,1242):
+**before 286.4s** (exact-logo box, 30 AI runs) -> **after 22.4s**
+(mode=reuse, **3 AI runs**, 1 recompute at final frame),
+**peak PSS 401-421MB** (< 512MB), 150/150 frames, 720x1280,
+30fps, 5.000s, audio MD5 identical. Frames at 1.9s/2.8s viewed:
+logo gone, hand/arm sharp and aligned, wood grain reconstructed,
+no blur patch; small AI artifact on the arm (same class as the
+ramfix proof) and a small light artifact in the background plate
+right of the arm at 2.8s. Proof: `proof/speed-after.mp4`,
+`proof/speed-after-1.9.png`, `proof/speed-after-2.8.png`.
+Note: an exact-logo-sized box gives a much worse AI fill
+(hallucinated collage, `proof/speed-before-1.9.png`) — the user
+box should include some area around the logo, as drag-box users
+naturally do; static-mask separation needs that margin.
+
+Moving-background proof: `test/make-moving-bg.py` (3px/frame pan,
+static logo, arm sweeping behind it). Camera motion detected ->
+legacy fallback (mode=legacy, 16 AI runs for 2.5s/77 frames,
+84.5s throttled local, peak PSS 428MB); frame at 1.2s viewed:
+logo gone, arm aligned, planks aligned, no stale fill
+(`proof/moving-bg-after.png`). Moving-background videos stay
+slow — that is the honest floor on this CPU; reuse only helps
+when the background is static.
+
+Blitz estimate (not yet measured live): AI runs drop 30 -> ~3,
+so the AI share of the 554s (~510s) drops to ~51s; plus
+sampling/decode/encode overhead, expect roughly **60-110s for a
+5s video** and **110-180s for 10s** (AI cost stays flat, the
+rest scales). Measure on the host after deploy before promising
+users a time.
+
 ## Auto Detect (honest limits)
 
 Heuristic, not a trained model: a logo sits still while the scene
@@ -232,7 +288,7 @@ Env vars: `PORT` (host), `MAX_UPLOAD_MB` (200), `MAX_DURATION_S`
 (medium; `fast`/`veryfast` speeds encoding but grows files),
 `MAX_PARALLEL_JOBS` (1), `MAX_QUEUED_JOBS` (4), `JOB_TTL_S` (1800),
 `INPAINT_ENGINE` (auto|migan|opencv), `AI_KEYFRAME_EVERY` (5),
-`AI_MAX_DIM` (384),
+`AI_MAX_DIM` (384), `REUSE_FILL` (1; 0 = old per-keyframe path),
 `MODEL_DIR`, `MODEL_URL`.
 
 **Free-host honesty:** needs Python 3.11+, ffmpeg binary, and real
