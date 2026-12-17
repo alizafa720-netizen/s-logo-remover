@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="ur">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>S Logo Remover — Video/Photo se Logo Saaf Karo</title>
+<meta name="description" content="Video aur photo se logo / watermark AI se saaf karo. Quality waisi ki waisi. 100% free.">
+<style>
+*{box-sizing:border-box;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#04060e;color:#f4f6ff;min-height:100vh}
+.bg{position:fixed;inset:0;background:radial-gradient(560px 340px at 12% -4%,rgba(124,92,255,.5),transparent 62%),radial-gradient(560px 360px at 92% 0%,rgba(0,170,255,.4),transparent 62%),radial-gradient(500px 380px at 50% 112%,rgba(255,70,160,.28),transparent 62%),linear-gradient(180deg,#070a18,#04060e);pointer-events:none}
+.stars{position:fixed;inset:0;background-image:radial-gradient(1.4px 1.4px at 12% 18%,rgba(255,255,255,.8),transparent),radial-gradient(1.2px 1.2px at 84% 12%,rgba(255,255,255,.7),transparent),radial-gradient(1.3px 1.3px at 68% 30%,rgba(255,255,255,.55),transparent),radial-gradient(1.1px 1.1px at 28% 42%,rgba(255,255,255,.5),transparent),radial-gradient(1.4px 1.4px at 93% 46%,rgba(255,255,255,.6),transparent),radial-gradient(1.1px 1.1px at 6% 58%,rgba(255,255,255,.45),transparent);pointer-events:none}
+.wrap{position:relative;z-index:2;max-width:560px;margin:0 auto;padding:22px 18px 34px}
+.head{display:flex;align-items:center;gap:11px}
+.mark{width:43px;height:43px;border-radius:13px;background:linear-gradient(150deg,#1a2140,#05070f);border:1px solid rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:900;position:relative;box-shadow:0 12px 26px rgba(0,0,0,.55);flex:none}
+.mark i{position:absolute;right:-6px;top:-6px;width:18px;height:18px;border-radius:50%;background:linear-gradient(135deg,#7c5cff,#00c2ff);color:#fff;font-size:10px;font-style:normal;display:flex;align-items:center;justify-content:center}
+.head h1{font-size:17px;margin:0;font-weight:800}
+.head p{margin:1px 0 0;font-size:11.5px;color:#98a3c4}
+.free{margin-left:auto;font-size:10.5px;font-weight:800;letter-spacing:1.2px;color:#5eead4;background:rgba(45,212,191,.1);border:1px solid rgba(45,212,191,.4);padding:7px 12px;border-radius:20px;flex:none}
+.hero{text-align:center;margin:26px 0 0}
+.hero h2{font-size:30px;line-height:1.16;margin:0;font-weight:900;letter-spacing:-.5px}
+.hero h2 span{background:linear-gradient(92deg,#a78bfa,#38bdf8 55%,#34d399);-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{color:#98a3c4;font-size:13.5px;line-height:1.55;margin:10px auto 0;max-width:420px}
+.seg{display:flex;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:4px;margin:22px 0 16px}
+.seg button{flex:1;border:0;background:none;color:#98a3c4;font-size:14px;font-weight:700;padding:12px;border-radius:12px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px}
+.seg button.on{background:linear-gradient(135deg,#7c5cff,#0090ff);color:#fff;box-shadow:0 10px 24px rgba(90,110,255,.5)}
+.drop{border:2px dashed rgba(140,160,255,.4);border-radius:20px;padding:34px 16px;text-align:center;background:rgba(255,255,255,.04);cursor:pointer;transition:.2s}
+.drop:active{border-color:#00c2ff;background:rgba(0,194,255,.07)}
+.drop .ic{width:56px;height:56px;margin:0 auto 12px;border-radius:17px;background:linear-gradient(150deg,rgba(124,92,255,.35),rgba(0,194,255,.2));display:flex;align-items:center;justify-content:center}
+.drop b{font-size:16px}
+.drop p{margin:6px 0 0;color:#98a3c4;font-size:12.5px;line-height:1.5}
+.stage{position:relative;border-radius:20px;overflow:hidden;background:#000;border:1px solid rgba(255,255,255,.2);box-shadow:0 30px 60px rgba(0,0,0,.6);display:none}
+.stage video,.stage img{display:block;width:100%;height:auto;max-height:62vh;object-fit:contain;background:#000}
+.overlay{position:absolute;inset:0;touch-action:none;display:none;cursor:crosshair;z-index:5}
+.overlay.on{display:block}
+.sel{position:absolute;border:2.5px dashed #00e0ff;border-radius:10px;background:rgba(0,194,255,.16);box-shadow:0 0 24px rgba(0,224,255,.5);display:none;pointer-events:none;z-index:6}
+.sel span{position:absolute;top:-25px;left:-2px;background:linear-gradient(135deg,#00c2ff,#0077ff);color:#fff;font-size:9.5px;font-weight:800;letter-spacing:.4px;padding:4px 8px;border-radius:7px;white-space:nowrap}
+.fname{display:none;align-items:center;gap:8px;margin-top:10px;color:#aeb9da;font-size:12.5px}
+.fname b{color:#eef1ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fname button{margin-left:auto;background:none;border:0;color:#7dd3fc;font-weight:700;font-size:12.5px;cursor:pointer;flex:none}
+.hint{text-align:center;color:#aeb9da;font-size:12.5px;margin:14px 0 0;min-height:17px;font-weight:600;line-height:1.5}
+.btn{position:relative;overflow:hidden;width:100%;border:0;border-radius:17px;padding:18px;font-size:16.5px;font-weight:800;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:10px;transition:transform .15s,opacity .2s}
+.btn:active{transform:scale(.985)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.try{background:linear-gradient(135deg,#8b5cff,#0077ff);box-shadow:0 18px 38px rgba(80,110,255,.45),inset 0 1px 0 rgba(255,255,255,.45);margin-top:14px}
+.try.on{background:linear-gradient(135deg,#00b37a,#00a86b);box-shadow:0 18px 38px rgba(0,180,120,.4)}
+.sub{display:flex;gap:10px;margin-top:11px}
+.sub button{flex:1;border-radius:15px;padding:15px 6px;font-size:14px;font-weight:800;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;color:#fff;transition:transform .15s,opacity .2s}
+.sub button:active{transform:scale(.97)}
+.sub button:disabled{opacity:.45;cursor:not-allowed}
+.b-auto{background:linear-gradient(150deg,rgba(124,92,255,.32),rgba(124,92,255,.1));border:1.5px solid rgba(167,139,250,.65)}
+.b-up{background:linear-gradient(150deg,rgba(0,194,255,.28),rgba(0,194,255,.08));border:1.5px solid rgba(56,189,248,.6)}
+.remove{background:linear-gradient(135deg,#16a34a,#059669);box-shadow:0 18px 38px rgba(22,163,74,.4);margin-top:11px;display:none}
+.prog{display:none;margin-top:18px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.11);border-radius:16px;padding:16px}
+.prog .row{display:flex;justify-content:space-between;font-size:13px;font-weight:700}
+.prog .row span:last-child{color:#38bdf8}
+.track{height:10px;border-radius:8px;background:rgba(255,255,255,.12);margin-top:11px;overflow:hidden}
+.fill{height:100%;width:0%;border-radius:8px;background:linear-gradient(90deg,#7c5cff,#00c2ff,#34d399);transition:width .5s ease}
+.prog p{margin:10px 0 0;color:#98a3c4;font-size:12px;line-height:1.5}
+.err{display:none;margin-top:14px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.45);color:#fecaca;border-radius:14px;padding:13px 15px;font-size:13.5px;line-height:1.55;font-weight:600}
+.result{display:none;margin-top:20px}
+.result h3{margin:0 0 12px;font-size:17px;text-align:center}
+.ba{display:flex;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);border-radius:13px;padding:4px;margin:0 auto 12px;max-width:300px}
+.ba button{flex:1;border:0;background:none;color:#98a3c4;font-size:13px;font-weight:800;padding:9px;border-radius:10px;cursor:pointer}
+.ba button.on{background:linear-gradient(135deg,#16a34a,#059669);color:#fff}
+.dl{background:linear-gradient(135deg,#16a34a,#059669);box-shadow:0 18px 38px rgba(22,163,74,.4);margin-top:14px;text-decoration:none}
+.again{display:block;margin:14px auto 0;background:none;border:0;color:#8b96b5;font-size:13px;font-weight:700;cursor:pointer;text-decoration:underline}
+.steps{display:flex;gap:9px;margin-top:24px}
+.step{flex:1;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);border-radius:15px;padding:13px 8px;text-align:center}
+.step b{display:flex;align-items:center;justify-content:center;width:23px;height:23px;margin:0 auto 7px;border-radius:50%;background:linear-gradient(135deg,#7c5cff,#00c2ff);color:#fff;font-size:12px}
+.step strong{display:block;font-size:12.5px}
+.step span{font-size:11px;color:#98a3c4;line-height:1.4;display:block;margin-top:2px}
+.foot{display:flex;justify-content:center;gap:14px;margin-top:18px;padding-top:16px;border-top:1px solid rgba(255,255,255,.09);color:#8b96b5;font-size:11.5px;flex-wrap:wrap;text-align:center}
+input[type=file]{display:none}
+</style>
+</head>
+<body>
+<div class="bg"></div><div class="stars"></div>
+<div class="wrap">
+  <div class="head">
+    <div class="mark">S<i>✕</i></div>
+    <div><h1>S Logo Remover</h1><p>AI Watermark Eraser</p></div>
+    <div class="free">100% FREE</div>
+  </div>
+
+  <div class="hero">
+    <h2>Logo par <span>box banao,</span><br>logo gayab</h2>
+    <p>Video ya photo daalo, logo ke gird box banao ya Auto Detect dabao — AI logo saaf kar dega, quality waisi ki waisi rahegi.</p>
+  </div>
+
+  <div class="seg">
+    <button class="on" id="tV">🎬&nbsp; Video</button>
+    <button id="tP">🖼️&nbsp; Photo</button>
+  </div>
+
+  <div class="drop" id="drop">
+    <div class="ic"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#a5c8ff" stroke-width="2.3"><path d="M12 16V4m0 0 4.5 4.5M12 4 7.5 8.5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></div>
+    <b id="dropT">Apni video yahan daalo</b>
+    <p id="dropS">Tap karke select karo<br>MP4, MOV, WebM · zyada se zyada 200MB</p>
+  </div>
+  <input type="file" id="fileIn" accept="video/*">
+
+  <div class="stage" id="stage">
+    <video id="vid" controls playsinline preload="metadata" style="display:none"></video>
+    <img id="img" alt="" style="display:none">
+    <div class="overlay" id="overlay"></div>
+    <div class="sel" id="sel"><span>YE JAGAH SELECT HO GAYI</span></div>
+  </div>
+  <div class="fname" id="fname"><span>📄</span><b id="fnameT"></b><button id="changeBtn">Badlo</button></div>
+
+  <p class="hint" id="hint">Pehle video select karo 👆</p>
+  <div class="err" id="err"></div>
+
+  <button class="btn try" id="tryBtn" disabled>
+    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.3"><rect x="3.5" y="3.5" width="17" height="17" rx="3" stroke-dasharray="4.5 3.5"/><path d="M12 8v8M8 12h8"/></svg>
+    <span id="tryT">Khud Try Karo — Box Banao</span>
+  </button>
+  <div class="sub">
+    <button class="b-auto" id="autoBtn" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#c4b5fd" stroke-width="2.3"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg><span id="autoT">Auto Detect</span></button>
+    <button class="b-up" id="upBtn"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#7dd3fc" stroke-width="2.3"><path d="M12 16V4m0 0 4.5 4.5M12 4 7.5 8.5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg><span id="upT">Video Select Karo</span></button>
+  </div>
+  <button class="btn remove" id="removeBtn">✨&nbsp; Logo Remove Karo</button>
+
+  <div class="prog" id="prog">
+    <div class="row"><span id="progT">AI logo saaf kar raha hai...</span><span id="progPct">0%</span></div>
+    <div class="track"><div class="fill" id="progFill"></div></div>
+    <p>Video band mat karo, page khula rakho. Bari video ko kuch minute lag sakte hain — har frame saaf hota hai taake quality kharab na ho.</p>
+  </div>
+
+  <div class="result" id="result">
+    <h3>🎉 Logo saaf ho gaya!</h3>
+    <div class="ba">
+      <button id="baBefore">Pehle</button>
+      <button id="baAfter" class="on">Baad Mein ✓</button>
+    </div>
+    <div class="stage" id="rStage" style="display:block">
+      <video id="rVid" controls playsinline style="display:none"></video>
+      <img id="rImg" alt="" style="display:none">
+    </div>
+    <a class="btn dl" id="dlBtn" href="#" download="saaf-video.mp4">⬇&nbsp; <span id="dlT">Saaf Video Download Karo</span></a>
+    <button class="again" id="againBtn">Ek aur saaf karo</button>
+  </div>
+
+  <div class="steps">
+    <div class="step"><b>1</b><strong>Video daalo</strong><span>Tap karke select karo</span></div>
+    <div class="step"><b>2</b><strong>Box banao</strong><span>Ya Auto Detect dabao</span></div>
+    <div class="step"><b>3</b><strong>Download</strong><span>Saaf video le lo</span></div>
+  </div>
+
+  <div class="foot"><span>Original quality</span><span>·</span><span>File khud delete ho jati hai</span><span>·</span><span>Koi sign-up nahi</span></div>
+</div>
+
+<script>
+// ============================================================
+// API_BASE: khaali = yehi server (single-server deployment).
+// Frontend Cloudflare par aur backend alag free host par ho to
+// yahan backend ka poora address likho, maslan:
+// const API_BASE = "https://s-logo-remover.example-host.app";
+// ============================================================
+const API_BASE = "";
+
+const $ = id => document.getElementById(id);
+let mode = "video";            // "video" | "photo"
+let file = null, fileURL = null;
+let box = null;                // {x,y,w,h} fractions of the media
+let drawMode = false, drawing = false, sx = 0, sy = 0;
+let busy = false, pollTimer = null;
+let resultURL = null;
+
+function showErr(msg){ const e=$("err"); e.textContent=msg; e.style.display="block"; }
+function hideErr(){ $("err").style.display="none"; }
+function hint(msg){ $("hint").textContent=msg; }
+function mediaEl(){ return mode==="video" ? $("vid") : $("img"); }
+
+function setMode(m){
+  if(busy) return;
+  mode=m;
+  $("tV").className = m==="video"?"on":"";
+  $("tP").className = m==="photo"?"on":"";
+  $("fileIn").accept = m==="video" ? "video/*" : "image/*";
+  $("dropT").textContent = m==="video" ? "Apni video yahan daalo" : "Apni photo yahan daalo";
+  $("dropS").innerHTML = m==="video"
+    ? "Tap karke select karo<br>MP4, MOV, WebM · zyada se zyada 200MB"
+    : "Tap karke select karo<br>JPG, PNG, WebP · zyada se zyada 200MB";
+  $("upT").textContent = m==="video" ? "Video Select Karo" : "Photo Select Karo";
+  $("dlT").textContent = m==="video" ? "Saaf Video Download Karo" : "Saaf Photo Download Karo";
+  resetAll();
+}
+$("tV").onclick=()=>setMode("video");
+$("tP").onclick=()=>setMode("photo");
+
+function resetAll(){
+  file=null; box=null; drawMode=false;
+  if(fileURL) URL.revokeObjectURL(fileURL); fileURL=null;
+  if(resultURL) URL.revokeObjectURL(resultURL); resultURL=null;
+  $("stage").style.display="none"; $("drop").style.display="block";
+  $("fname").style.display="none"; $("result").style.display="none";
+  $("prog").style.display="none"; $("removeBtn").style.display="none";
+  $("sel").style.display="none"; $("overlay").className="overlay";
+  $("tryBtn").disabled=true; $("autoBtn").disabled=true;
+  $("tryBtn").className="btn try"; $("tryT").textContent="Khud Try Karo — Box Banao";
+  $("vid").removeAttribute("src"); $("img").removeAttribute("src");
+  hideErr();
+  hint(mode==="video" ? "Pehle video select karo 👆" : "Pehle photo select karo 👆");
+}
+
+$("drop").onclick=()=>{ if(!busy) $("fileIn").click(); };
+$("upBtn").onclick=()=>{ if(!busy) $("fileIn").click(); };
+$("changeBtn").onclick=()=>{ if(!busy) $("fileIn").click(); };
+$("againBtn").onclick=()=>{ resetAll(); window.scrollTo({top:0,behavior:"smooth"}); };
+
+$("fileIn").onchange=e=>{
+  const f=e.target.files[0]; e.target.value="";
+  if(!f) return;
+  hideErr();
+  if(f.size>200*1024*1024){ showErr("File bohat bari hai — zyada se zyada 200MB wali bhejo."); return; }
+  if(mode==="video" && !f.type.startsWith("video")){ showErr("Ye video nahi lagti — sahi video select karo, ya upar Photo wala hissa chuno."); return; }
+  if(mode==="photo" && !f.type.startsWith("image")){ showErr("Ye photo nahi lagti — sahi photo select karo, ya upar Video wala hissa chuno."); return; }
+  file=f; box=null; drawMode=false;
+  if(fileURL) URL.revokeObjectURL(fileURL);
+  fileURL=URL.createObjectURL(f);
+  $("drop").style.display="none";
+  $("stage").style.display="block";
+  $("vid").style.display = mode==="video"?"block":"none";
+  $("img").style.display = mode==="photo"?"block":"none";
+  mediaEl().src=fileURL;
+  $("fname").style.display="flex";
+  $("fnameT").textContent=f.name+" ("+(f.size/1048576).toFixed(1)+" MB)";
+  $("sel").style.display="none"; $("overlay").className="overlay";
+  $("removeBtn").style.display="none"; $("result").style.display="none";
+  $("tryBtn").disabled=false; $("autoBtn").disabled=false;
+  $("tryBtn").className="btn try"; $("tryT").textContent="Khud Try Karo — Box Banao";
+  hint("Ab neeche wala button dabao aur logo par box banao, ya Auto Detect dabao 👇");
+  $("stage").scrollIntoView({behavior:"smooth",block:"center"});
+};
+
+// ---- media content rect (video/img may letterbox inside the stage) ----
+function contentRect(){
+  const el=mediaEl(), r=el.getBoundingClientRect(), sr=$("stage").getBoundingClientRect();
+  const nw = mode==="video" ? el.videoWidth : el.naturalWidth;
+  const nh = mode==="video" ? el.videoHeight : el.naturalHeight;
+  if(!nw||!nh) return {x:0,y:0,w:sr.width,h:sr.height};
+  const scale=Math.min(r.width/nw, r.height/nh);
+  const w=nw*scale, h=nh*scale;
+  return {x:(r.left-sr.left)+(r.width-w)/2, y:(r.top-sr.top)+(r.height-h)/2, w, h};
+}
+function drawBoxDiv(){
+  const sel=$("sel");
+  if(!box){ sel.style.display="none"; return; }
+  const c=contentRect();
+  sel.style.display="block";
+  sel.style.left=(c.x+box.x*c.w)+"px"; sel.style.top=(c.y+box.y*c.h)+"px";
+  sel.style.width=(box.w*c.w)+"px";   sel.style.height=(box.h*c.h)+"px";
+}
+window.addEventListener("resize",drawBoxDiv);
+$("vid").addEventListener("loadedmetadata",drawBoxDiv);
+$("img").addEventListener("load",drawBoxDiv);
+
+// ---- khud box banao (drag) ----
+$("tryBtn").onclick=()=>{
+  if(!file||busy) return;
+  hideErr();
+  drawMode=true;
+  $("overlay").className="overlay on";
+  $("tryBtn").className="btn try on";
+  $("tryT").textContent="Ab logo par box banao...";
+  if(mode==="video") $("vid").pause();
+  hint("👆 Logo ke gird ungli / mouse drag karke box banao");
+};
+function stagePos(e){
+  const sr=$("stage").getBoundingClientRect(), c=contentRect();
+  return { fx:Math.max(0,Math.min(1,(e.clientX-sr.left-c.x)/c.w)),
+           fy:Math.max(0,Math.min(1,(e.clientY-sr.top-c.y)/c.h)) };
+}
+const ov=$("overlay");
+ov.addEventListener("pointerdown",e=>{
+  if(!drawMode||busy) return;
+  drawing=true; ov.setPointerCapture(e.pointerId);
+  const p=stagePos(e); sx=p.fx; sy=p.fy;
+  box={x:sx,y:sy,w:0,h:0}; drawBoxDiv();
+});
+ov.addEventListener("pointermove",e=>{
+  if(!drawing) return;
+  const p=stagePos(e);
+  box={x:Math.min(sx,p.fx), y:Math.min(sy,p.fy),
+       w:Math.abs(p.fx-sx), h:Math.abs(p.fy-sy)};
+  drawBoxDiv();
+});
+ov.addEventListener("pointerup",()=>{
+  if(!drawing) return; drawing=false;
+  if(!box||box.w<0.02||box.h<0.015){
+    box=null; drawBoxDiv();
+    hint("Box bohat chhota hai — logo ke gird bara box banao");
+    return;
+  }
+  drawMode=false; $("overlay").className="overlay";
+  $("tryBtn").className="btn try"; $("tryT").textContent="Box Badalna Hai? Dobara Banao";
+  $("removeBtn").style.display="flex";
+  hint("✅ Jagah select ho gayi — ab Logo Remove Karo dabao");
+});
+
+// ---- auto detect ----
+$("autoBtn").onclick=async()=>{
+  if(!file||busy) return;
+  hideErr();
+  $("autoBtn").disabled=true; $("autoT").textContent="AI dhoond raha hai...";
+  hint("🤖 AI logo dhoond raha hai...");
+  try{
+    const fd=new FormData(); fd.append("file",file);
+    const r=await fetch(API_BASE+"/detect",{method:"POST",body:fd});
+    const d=await r.json().catch(()=>null);
+    if(!r.ok||!d) throw new Error((d&&d.error)||"Server se jawab nahi aaya — dobara try karo.");
+    if(d.found&&d.box){
+      box=d.box; drawBoxDiv();
+      $("removeBtn").style.display="flex";
+      $("tryT").textContent="Box Badalna Hai? Dobara Banao";
+      hint("🤖 AI ne logo dhoond liya aur box laga diya — theek hai to Logo Remove Karo dabao, warna khud box banao");
+    }else{
+      hint("AI ko logo nahi mila — koi baat nahi, khud box bana lo 👇");
+      showErr("Auto Detect ko logo nahi mila. Neeche 'Khud Try Karo' dabao aur logo par khud box banao.");
+    }
+  }catch(err){
+    showErr(err.message==="Failed to fetch"
+      ? "Server se rabta nahi ho raha — internet check karke dobara try karo."
+      : err.message);
+    hint("Kuch masla ho gaya — dobara try karo");
+  }finally{
+    $("autoBtn").disabled=false; $("autoT").textContent="Auto Detect";
+  }
+};
+
+// ---- remove (job + progress polling) ----
+function setBusy(b){
+  busy=b;
+  $("tryBtn").disabled=b||!file; $("autoBtn").disabled=b||!file;
+  $("upBtn").disabled=b; $("removeBtn").disabled=b;
+}
+function setProgress(pct,text){
+  $("prog").style.display="block";
+  $("progFill").style.width=pct+"%";
+  $("progPct").textContent=pct+"%";
+  if(text) $("progT").textContent=text;
+}
+$("removeBtn").onclick=async()=>{
+  if(!file){ showErr("Pehle video/photo select karo."); return; }
+  if(!box){ showErr("Logo par box banao, phir bhejo."); return; }
+  hideErr(); setBusy(true);
+  $("result").style.display="none";
+  setProgress(2,"Video server ko bhej raha hai...");
+  hint("⏳ Kaam shuru ho gaya hai, page khula rakho");
+  try{
+    const fd=new FormData();
+    fd.append("file",file);
+    fd.append("x",box.x); fd.append("y",box.y);
+    fd.append("w",box.w); fd.append("h",box.h);
+    const r=await fetch(API_BASE+"/jobs/remove-"+mode,{method:"POST",body:fd});
+    const d=await r.json().catch(()=>null);
+    if(!r.ok||!d||!d.job_id)
+      throw new Error((d&&d.error)||"Server se jawab nahi aaya — dobara try karo.");
+    pollJob(d.job_id, Date.now());
+  }catch(err){
+    setBusy(false); $("prog").style.display="none";
+    showErr(err.message==="Failed to fetch"
+      ? "Server se rabta nahi ho raha — internet check karke dobara try karo."
+      : err.message);
+    hint("Kuch masla ho gaya — dobara try karo");
+  }
+};
+function pollJob(id, started){
+  clearTimeout(pollTimer);
+  pollTimer=setTimeout(async()=>{
+    if(Date.now()-started>20*60*1000){
+      setBusy(false); $("prog").style.display="none";
+      showErr("Bohat time lag gaya — server slow hai. Chhoti video try karo ya thori dair baad dobara karo.");
+      hint("Time khatam ho gaya — dobara try karo");
+      return;
+    }
+    try{
+      const r=await fetch(API_BASE+"/jobs/"+id);
+      const d=await r.json().catch(()=>null);
+      if(!r.ok||!d) throw new Error((d&&d.error)||"Server se jawab nahi aaya.");
+      if(d.status==="queued") setProgress(3,"Line mein hai — server busy hai, thora intezar karo...");
+      else if(d.status==="running")
+        setProgress(Math.max(4,d.progress||4),
+          (d.progress||0)<8 ? "AI logo dhoond / tayyari kar raha hai..."
+                            : "AI logo saaf kar raha hai...");
+      else if(d.status==="error") throw new Error(d.error||"Kuch masla ho gaya — dobara try karo.");
+      else if(d.status==="done"){ setProgress(100,"Ho gaya!"); await fetchResult(id); return; }
+      pollJob(id, started);
+    }catch(err){
+      // network ki chhoti rukawat par foran haar nahi maante
+      if(err.message==="Failed to fetch" && Date.now()-started<3*60*1000){
+        setProgress(parseInt($("progPct").textContent)||5,"Rabta dobara jod raha hai...");
+        pollJob(id, started); return;
+      }
+      setBusy(false); $("prog").style.display="none";
+      showErr(err.message==="Failed to fetch"
+        ? "Server se rabta toot gaya — internet check karke dobara try karo."
+        : err.message);
+      hint("Kuch masla ho gaya — dobara try karo");
+    }
+  }, 1500);
+}
+async function fetchResult(id){
+  try{
+    const r=await fetch(API_BASE+"/jobs/"+id+"/file");
+    if(!r.ok){ const d=await r.json().catch(()=>null);
+      throw new Error((d&&d.error)||"Saaf file nahi mili — dobara try karo."); }
+    const blob=await r.blob();
+    if(resultURL) URL.revokeObjectURL(resultURL);
+    resultURL=URL.createObjectURL(blob);
+    showResult(true);
+    $("prog").style.display="none";
+    hint("🎉 Ho gaya bhai! Logo gayab, quality waisi ki waisi");
+    $("result").scrollIntoView({behavior:"smooth",block:"start"});
+  }catch(err){
+    $("prog").style.display="none";
+    showErr(err.message);
+    hint("Kuch masla ho gaya — dobara try karo");
+  }finally{ setBusy(false); }
+}
+function showResult(after){
+  $("result").style.display="block";
+  $("baAfter").className=after?"on":"";
+  $("baBefore").className=after?"":"on";
+  const src=after?resultURL:fileURL;
+  $("rVid").style.display=mode==="video"?"block":"none";
+  $("rImg").style.display=mode==="photo"?"block":"none";
+  (mode==="video"?$("rVid"):$("rImg")).src=src;
+  const dl=$("dlBtn");
+  dl.href=resultURL;
+  dl.download=mode==="video"?"saaf-video.mp4":"saaf-photo.png";
+}
+$("baBefore").onclick=()=>showResult(false);
+$("baAfter").onclick=()=>showResult(true);
+</script>
+</body>
+</html>
