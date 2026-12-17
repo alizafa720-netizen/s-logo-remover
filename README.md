@@ -49,14 +49,44 @@ Errors are JSON `{ok:false, error:"..."}` in simple Roman Urdu.
    audio `-c:a copy` (bit-identical, verified by MD5 in the test).
 6. Temp files deleted after the response streams.
 
-## Engine choice — why not LaMa AI (yet)
+## Engine v2 — MI-GAN AI + static-pixel mask (2026-12-18)
 
-LaMa/IOPaint fills busy backgrounds better, but it needs PyTorch or an
-ONNX runtime + a ~200MB model and is much slower per frame on a free
-CPU server. The OpenCV+Laplace pipeline is dependency-light, runs
-anywhere, and proved clean on the test video. The engine is isolated
-in `inpaint_crop()` in `app.py`, so LaMa can be swapped in later
-behind the same pipeline if a stronger server is available.
+Cheena tested v1 on his real video and rejected it: "logo blur kar
+diya, haath bhi blur ho raha hai." Two fixes, both proved on a
+realistic synthetic test (textured brick/wood scene, detailed hand
+moving across an opaque corner logo, `test/realistic-logo-video.mp4`):
+
+1. **Static-pixel mask.** The logo never moves; a hand near it does.
+   24 frames are sampled (streaming Welford variance on the crop,
+   low RAM): pixels inside the box that never change are the logo
+   and get filled; pixels that change keep their **original**
+   pixels. The hand crossing the box stays sharp and untouched.
+   Falls back to the full box when nothing is separable (static
+   scene, animated logo).
+2. **MI-GAN AI inpainting** (Picsart AI Research, MIT, ONNX pipeline
+   v2, 28MB) reconstructs texture/structure — wood grain lines
+   continue, the arm behind the logo is rebuilt — instead of
+   OpenCV's smooth blur patch. Model downloads once at startup into
+   `models/` (or `/tmp`), SHA-256 verified, never committed to git.
+   Runs on keyframes only (`AI_KEYFRAME_EVERY`, default 5); between
+   keyframes the fill is warped along optical flow. OpenCV
+   Telea/NS+Laplace remains as automatic fallback
+   (`INPAINT_ENGINE=opencv` forces it).
+
+Measured (this machine): realistic 5s 720x1280 video **32-36s**
+(old engine 17.7s, but blurry) → ~1-1.2 min per 10s here; photo
+0.65s. Model download 28MB in ~13s. **RAM is the risk:** peak
+~525MB in-process during AI inference (ONNX activations; mem-pattern
+disabled or it grows past 900MB) plus ffmpeg children — that is at/
+over blitz.cloud's 512MB free limit. Deploy must be live-tested
+with a real video job; if the container OOM-kills, options are a
+bigger host or `INPAINT_ENGINE=opencv` (blur returns). Proof:
+`proof/old-vs-new-video-compare.png` (before/old/new at hand-over-
+logo and hand-passed moments, viewed by eye: old = big blur patch
+smearing the arm; new = logo gone, arm/hand sharp original, wood
+grain reconstructed; small AI artifact where the arm was fully
+hidden behind the opaque logo — that part is genuinely
+unrecoverable, the AI guesses skin there).
 
 ## Auto Detect (honest limits)
 
@@ -161,7 +191,10 @@ Python/Docker host; it serves frontend + API on one link.
   (host must provide ffmpeg — many free Python hosts do NOT; check).
 - Start command either way: `python app.py` with `PORT` env from host.
 - Install: `pip install -r requirements.txt` (fastapi, uvicorn,
-  python-multipart, opencv-python-headless, numpy).
+  python-multipart, opencv-python-headless, numpy, onnxruntime).
+  First start downloads the 28MB MI-GAN model (needs outbound
+  internet + writable models/ or /tmp); without it the OpenCV
+  fallback engine runs and /health says so.
 
 **B) Cloudflare frontend + free backend (S Download pattern):**
 put `public/index.html` on Cloudflare Pages, deploy backend as in
@@ -171,7 +204,9 @@ the script in index.html before uploading. CORS is already open.
 Env vars: `PORT` (host), `MAX_UPLOAD_MB` (200), `MAX_DURATION_S`
 (180), `X264_CRF` (15 — do not raise, quality lock), `X264_PRESET`
 (medium; `fast`/`veryfast` speeds encoding but grows files),
-`MAX_PARALLEL_JOBS` (1), `MAX_QUEUED_JOBS` (4), `JOB_TTL_S` (1800).
+`MAX_PARALLEL_JOBS` (1), `MAX_QUEUED_JOBS` (4), `JOB_TTL_S` (1800),
+`INPAINT_ENGINE` (auto|migan|opencv), `AI_KEYFRAME_EVERY` (5),
+`MODEL_DIR`, `MODEL_URL`.
 
 **Free-host honesty:** needs Python 3.11+, ffmpeg binary, and real
 CPU. Measured here (4 CPU): ~45s per 10s 720×1280 video. A

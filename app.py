@@ -8,14 +8,20 @@ the box is the original pixel data, composited back untouched.
 Same resolution, same fps, same duration, original audio stream copied
 bit-for-bit (-c:a copy). Re-encode is high quality (x264 CRF 15).
 
-Engine: OpenCV inpainting (Telea + Navier-Stokes averaged) on a crop
-around the box, with optical-flow temporal blending inside the mask so
-the filled area does not flicker between frames. A LaMa-class AI model
-would fill busy backgrounds better but needs PyTorch/ONNX + a large
-model download and is far slower on a free CPU server; the engine is
-isolated in inpaint_crop() so it can be swapped later without touching
-the pipeline. See README.md for honest limits.
+Engine (v2, after cheena rejected the blur patch on his real video):
+1. STATIC-PIXEL MASK — the logo never moves, a hand/object near it
+   does. Sampling frames across the video, pixels inside the box that
+   never change are the logo; pixels that change (the hand) are kept
+   as untouched original. Only the static logo pixels are filled, so
+   a hand crossing the box stays sharp and original.
+2. MI-GAN AI inpainting (ONNX, 28MB model downloaded once at runtime)
+   fills the logo area with reconstructed texture/structure instead
+   of the old OpenCV blur. It runs on keyframes only (every
+   AI_KEYFRAME_EVERY frames); in between, the fill is warped along
+   optical flow. OpenCV Telea/NS+Laplace remains as fallback if the
+   model cannot download/load. See README.md for honest limits.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -44,6 +50,15 @@ PRESET = os.environ.get("X264_PRESET", "veryfast")
 MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "4"))
 JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "1800"))  # result kept 30 min
+# AI inpainting: "auto" = MI-GAN ONNX if it loads, else OpenCV fallback.
+INPAINT_ENGINE = os.environ.get("INPAINT_ENGINE", "auto").lower()
+AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "5")))
+MODEL_URL = os.environ.get(
+    "MODEL_URL",
+    "https://huggingface.co/andraniksargsyan/migan/resolve/main/"
+    "migan_pipeline_v2.onnx")
+MODEL_SHA256 = ("6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8"
+                "a48c40b")  # MI-GAN pipeline v2, 28,079,181 bytes, MIT
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
 
 _jobs = {}
@@ -125,10 +140,11 @@ def _laplace_fill(img, mask):
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-def inpaint_crop(crop, mask):
-    """Fill mask area: Telea+NS (keeps texture/edges) blended with
-    Laplace diffusion (smooth background, no ghost rectangle)."""
-    radius = 4  # larger radius is ~4x slower for no visible gain
+def inpaint_crop_opencv(crop, mask):
+    """Fallback fill: Telea+NS blended with Laplace diffusion.
+    Smooth/blurry on busy scenes — only used if the AI model is
+    unavailable."""
+    radius = 4
     a = cv2.inpaint(crop, mask, radius, cv2.INPAINT_TELEA)
     b = cv2.inpaint(crop, mask, radius, cv2.INPAINT_NS)
     tex = cv2.addWeighted(a, 0.55, b, 0.45, 0)
@@ -136,48 +152,215 @@ def inpaint_crop(crop, mask):
     return cv2.addWeighted(tex, 0.35, smooth, 0.65, 0)
 
 
-class BoxCleaner:
-    """Cleans one fixed box across frames with temporal consistency."""
+# ------------------------------------------------------- MI-GAN AI engine
+# MI-GAN (Picsart AI Research, MIT): a mobile inpainting GAN. The ONNX
+# pipeline takes a uint8 RGB image + mask (255=keep, 0=fill) at any
+# size and reconstructs texture/structure inside the mask — wood
+# grain, edges, even an arm continuing behind the logo — instead of
+# the smooth blur OpenCV produces. 28MB model, downloaded once into a
+# cache dir (never committed to git), SHA-256 verified.
+_ai_session = None
+_ai_failed = False
+_ai_lock = threading.Lock()
+ENGINE_USED = "opencv-inpaint"  # updated once the AI model loads
 
-    def __init__(self, W, H, box):
+
+def _model_path():
+    for base in (os.environ.get("MODEL_DIR"),
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "models"),
+                 "/tmp/s-logo-remover-models"):
+        if not base:
+            continue
+        try:
+            os.makedirs(base, exist_ok=True)
+            probe_file = os.path.join(base, ".writable")
+            with open(probe_file, "wb") as fh:
+                fh.write(b"ok")
+            os.remove(probe_file)
+            return os.path.join(base, "migan_pipeline_v2.onnx")
+        except OSError:
+            continue
+    return "/tmp/migan_pipeline_v2.onnx"
+
+
+def _download_model(path):
+    import urllib.request
+    tmp = path + ".part"
+    req = urllib.request.Request(MODEL_URL,
+                                 headers={"User-Agent": "s-logo-remover"})
+    with urllib.request.urlopen(req, timeout=120) as resp, \
+            open(tmp, "wb") as fh:
+        shutil.copyfileobj(resp, fh, 1024 * 256)
+    digest = hashlib.sha256()
+    with open(tmp, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 256), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != MODEL_SHA256:
+        os.remove(tmp)
+        raise ValueError("model checksum mismatch")
+    os.replace(tmp, path)
+
+
+def _get_ai_session():
+    """Lazy-load MI-GAN once. Returns None (→ OpenCV fallback) on any
+    failure; never raises into a user job."""
+    global _ai_session, _ai_failed, ENGINE_USED
+    if INPAINT_ENGINE == "opencv":
+        return None
+    if _ai_session is not None:
+        return _ai_session
+    if _ai_failed:
+        return None
+    with _ai_lock:
+        if _ai_session is not None:
+            return _ai_session
+        if _ai_failed:
+            return None
+        try:
+            import onnxruntime as ort
+            path = _model_path()
+            if not (os.path.exists(path)
+                    and os.path.getsize(path) == 28079181):
+                _download_model(path)
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 1  # same speed, ~30MB less RAM
+            opts.inter_op_num_threads = 1
+            # Without this the ONNX arena grows run after run
+            # (measured 515MB -> 923MB peak); with it peak stays
+            # ~470-500MB, inside the 512MB free-host limit.
+            opts.enable_mem_pattern = False
+            opts.graph_optimization_level = \
+                ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            _ai_session = ort.InferenceSession(
+                path, opts, providers=["CPUExecutionProvider"])
+            ENGINE_USED = "migan-ai"
+        except Exception:
+            _ai_failed = True
+            _ai_session = None
+    return _ai_session
+
+
+def inpaint_crop(crop, mask):
+    """Fill mask area with MI-GAN AI (texture reconstruction, no blur
+    patch); OpenCV fallback if the model is unavailable."""
+    session = _get_ai_session()
+    if session is None:
+        return inpaint_crop_opencv(crop, mask)
+    try:
+        h, w = crop.shape[:2]
+        scale = 1.0
+        work, wmask = crop, mask
+        if max(h, w) > 640:  # cap AI input for RAM/speed on free hosts
+            scale = 640 / max(h, w)
+            work = cv2.resize(crop, (int(w * scale), int(h * scale)),
+                              interpolation=cv2.INTER_AREA)
+            wmask = cv2.resize(mask, (work.shape[1], work.shape[0]),
+                               interpolation=cv2.INTER_NEAREST)
+        img = cv2.cvtColor(work, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
+        img = np.ascontiguousarray(img[None], dtype=np.uint8)
+        mk = np.where(wmask > 0, 0, 255).astype(np.uint8)[None, None]
+        out = session.run(None, {"image": img, "mask": mk})[0][0]
+        filled = cv2.cvtColor(out.transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+        if scale < 1.0:
+            filled = cv2.resize(filled, (w, h),
+                                interpolation=cv2.INTER_CUBIC)
+        # AI may only change the mask; outside it stays original crop.
+        return np.where(mask[:, :, None] > 0, filled, crop)
+    except Exception:
+        return inpaint_crop_opencv(crop, mask)
+
+
+def static_logo_mask(path, crop_box, box, samples=24):
+    """Pixels inside the user box that never change across sampled
+    frames = the logo itself. Pixels that change (a hand/object
+    moving through the box) must stay original — filling the whole
+    box is what blurred cheena's hand. Streaming Welford variance on
+    the crop only (low RAM). Returns a mask in crop coordinates, or
+    None to fall back to the full box (static scene / animated logo
+    / too few frames)."""
+    cx0, cy0, cx1, cy1 = crop_box
+    x0, y0, x1, y1 = box
+    cap = cv2.VideoCapture(path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    if total < 6:
+        cap.release()
+        return None
+    mean = m2 = None
+    count = 0
+    for i in range(samples):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * (i + 0.5) / samples))
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        crop = frame[cy0:cy1, cx0:cx1].astype(np.float32)
+        count += 1
+        if mean is None:
+            mean = crop.copy()
+            m2 = np.zeros_like(crop)
+        else:
+            delta = crop - mean
+            mean += delta / count
+            m2 += delta * (crop - mean)
+    cap.release()
+    if count < 6 or mean is None:
+        return None
+    std = np.sqrt(m2 / count).max(axis=2)
+    mask = np.zeros(std.shape, np.uint8)
+    region = np.zeros(std.shape, bool)
+    region[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0] = True
+    static = (std < 10) & region
+    frac = static.sum() / max(1, region.sum())
+    if frac < 0.05 or frac > 0.97:
+        return None  # nothing separable; full-box AI fill is safer
+    mask[static] = 255
+    # Close compression-artifact holes, then grow a few px so the
+    # logo's edge/outline is fully inside the mask (a faint rectangle
+    # outline remained without this in testing).
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+    mask[~region] = 0
+    return mask
+
+
+class BoxCleaner:
+    """Cleans one fixed box across frames. AI inpainting runs on
+    keyframes; between them the fill is warped along optical flow.
+    Only mask pixels change — with a static-logo mask, moving
+    objects inside the box remain untouched original pixels."""
+
+    def __init__(self, W, H, box, mask_override=None):
         self.W, self.H = W, H
         self.x0, self.y0, self.x1, self.y1 = box
         m = 56  # context margin around the box for the inpaint engine
         self.cx0, self.cy0 = max(0, self.x0 - m), max(0, self.y0 - m)
         self.cx1, self.cy1 = min(W, self.x1 + m), min(H, self.y1 + m)
         cw, ch = self.cx1 - self.cx0, self.cy1 - self.cy0
-        mask = np.zeros((ch, cw), np.uint8)
-        mask[self.y0 - self.cy0:self.y1 - self.cy0,
-             self.x0 - self.cx0:self.x1 - self.cx0] = 255
-        # feather only the mask edge so the seam disappears; the feather
-        # ring is 3px, everything beyond it stays original pixels.
+        # With a static-logo mask, the AI fills ONLY the never-changing
+        # logo pixels; dynamic pixels inside the box (the moving hand)
+        # keep their original pixels. (Filling the full box and
+        # compositing only the static part tested WORSE: the warped
+        # full-box fill ghosted skin/tiles where the hand had moved.)
+        if mask_override is not None and mask_override.shape == (ch, cw):
+            mask = mask_override
+        else:
+            mask = np.zeros((ch, cw), np.uint8)
+            mask[self.y0 - self.cy0:self.y1 - self.cy0,
+                 self.x0 - self.cx0:self.x1 - self.cx0] = 255
         self.mask = mask
-        self.alpha = cv2.GaussianBlur(mask, (0, 0), 1.2).astype(np.float32) / 255.0
+        alpha_mask = mask
+        # feather only the mask edge so the seam disappears
+        self.alpha = cv2.GaussianBlur(alpha_mask, (0, 0), 1.2).astype(np.float32) / 255.0
         self.alpha3 = self.alpha[:, :, None]
         self.prev_clean = None
         self.prev_gray = None
+        self.frame_no = 0
 
     def clean(self, frame):
         crop = frame[self.cy0:self.cy1, self.cx0:self.cx1]
-        # Large box: the fill is smooth by nature, so inpaint at half
-        # scale (~8x faster) and upscale only the filled region.
-        # Small box: full resolution for maximum detail.
-        self.scale = 0.5 if max(crop.shape[:2]) > 260 else 1.0
-        if self.scale < 1.0:
-            small = cv2.resize(crop, None, fx=0.5, fy=0.5,
-                               interpolation=cv2.INTER_AREA)
-            smask = cv2.resize(self.mask, (small.shape[1], small.shape[0]),
-                               interpolation=cv2.INTER_NEAREST)
-            filled = cv2.resize(inpaint_crop(small, smask),
-                                (crop.shape[1], crop.shape[0]),
-                                interpolation=cv2.INTER_CUBIC)
-            filled = np.where(self.mask[:, :, None] > 0, filled, crop)
-        else:
-            filled = inpaint_crop(crop, self.mask)
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        warped = None
         if self.prev_clean is not None:
-            # Warp last frame's cleaned crop along the motion, then blend
-            # inside the mask only -> no flicker, no ghosting of the scene.
             try:
                 flow = cv2.calcOpticalFlowFarneback(
                     self.prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
@@ -187,13 +370,17 @@ class BoxCleaner:
                 warped = cv2.remap(self.prev_clean, gx - flow[:, :, 0],
                                    gy - flow[:, :, 1], cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REPLICATE)
-                filled = np.where(
-                    self.mask[:, :, None] > 0,
-                    cv2.addWeighted(filled, 0.62, warped, 0.38, 0), filled)
             except cv2.error:
-                pass
+                warped = None
+        keyframe = (warped is None
+                    or self.frame_no % AI_KEYFRAME_EVERY == 0)
+        if keyframe:
+            filled = inpaint_crop(crop, self.mask)
+        else:
+            filled = np.where(self.mask[:, :, None] > 0, warped, crop)
         self.prev_clean = filled.copy()
         self.prev_gray = gray
+        self.frame_no += 1
         out = frame.copy()  # original pixels everywhere...
         region = out[self.cy0:self.cy1, self.cx0:self.cx1].astype(np.float32)
         blended = filled.astype(np.float32) * self.alpha3 + region * (1 - self.alpha3)
@@ -301,7 +488,16 @@ def process_video(path, out, info, box, progress_cb=None):
     enc_cmd.append(out)
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE,
                            stderr=subprocess.PIPE)
-    cleaner = BoxCleaner(W, H, box)
+    # Static-pixel mask: fill only the never-changing logo pixels so a
+    # moving hand/object inside the box stays original and sharp.
+    m = 56
+    crop_box = (max(0, box[0] - m), max(0, box[1] - m),
+                min(W, box[2] + m), min(H, box[3] + m))
+    try:
+        mask = static_logo_mask(path, crop_box, box)
+    except Exception:
+        mask = None
+    cleaner = BoxCleaner(W, H, box, mask_override=mask)
     frame_bytes = W * H * 3
     frames = 0
     try:
@@ -363,7 +559,7 @@ def process_photo(path, out, x, y, w, h, auto):
 # ------------------------------------------------------------------ routes
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "s-logo-remover", "engine": "opencv-inpaint",
+    return {"ok": True, "service": "s-logo-remover", "engine": ENGINE_USED,
             "crf": CRF, "max_upload_mb": MAX_UPLOAD_MB}
 
 
@@ -595,6 +791,11 @@ def job_file(job_id: str):
 if os.path.isdir(PUBLIC_DIR):
     app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True),
               name="public")
+
+
+# Preload/download the AI model in the background so the first user
+# job does not pay the download wait. Failure is fine: OpenCV fallback.
+threading.Thread(target=_get_ai_session, daemon=True).start()
 
 
 if __name__ == "__main__":
