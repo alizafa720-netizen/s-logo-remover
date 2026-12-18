@@ -493,3 +493,50 @@ Proof (local, CPU-throttled; ratios are the measure):
   LaMa photo ~599MB (process peak incl. kept-loaded session;
   under the 1GB host, but 2 parallel jobs + both sessions
   cached must be live-measured — do not claim proven).
+
+## Full-fast v6 (2026-12-18, no quality loss)
+
+Cheena: live 93.6s for the realistic 5s video is too slow.
+Profiled locally (throttled, ratios matter): total 40.6s =
+AI plates 21.2s (2 MI-GAN runs, 52%), per-frame reuse work
+12.9s, analysis 3.1s, encode pass 2.3s, decode/write ~1.2s.
+
+Cuts, all quality-neutral:
+- Per-frame reuse float work only inside the changed
+  sub-rectangle (was whole 458x426 context crop); strip centres
+  computed only in the edge bands; dynamic-map dilations
+  precomputed once (were redone every frame); segment shift
+  quantized to whole px + shifted fill cached.
+  clean_crop 12.9s -> 3.7s per 150 frames.
+- Analysis: cap.grab() skip for non-sample frames, half-res
+  variance for large crops (mask dilated 9px after, edge
+  precision unaffected), cheaper gray downscale. 3.1s -> 2.1s.
+- ONNX intra-op threads 1 -> 2 (`AI_THREADS`): MI-GAN run
+  8.9-10.1s -> 7.5-7.9s locally; 4 threads slower.
+- Encode preset veryfast -> superfast + x264 threads=2, CRF 15
+  unchanged: encode 2.19s -> ~1.5s, SSIM vs veryfast encode
+  0.9977, file 1.72MB -> 2.41MB (bigger download is the cost).
+  Ultrafast measured 1.19s/2.66MB/SSIM 0.9975 — rejected,
+  size/traffic cost not worth ~0.3s.
+- Legacy flow at half res scaled up; legacy blend sub-rect only.
+- Rejected after measuring: int8-quantized MI-GAN (slower,
+  13.2-13.7s/run, fill diff p99=19), context margin 150->64
+  (24.1s but rectangular arm artifact at 2.8s; margin 96 fell
+  to legacy), AI_MAX_DIM 256/320 (no clear gain, MI-GAN
+  resizes to 512 internally).
+
+Proof (local throttled): realistic 5s **40.6s -> 28.8-29.0s
+(~29% faster)**, 150/150, 720x1280, 30fps, 5.000s, audio MD5
+identical, frames 1.9s/2.8s viewed (logo gone, hand sharp,
+same small arm notch as v5 where it was hidden behind the
+logo), frame diff vs live v5 output mean 0.71-0.75/255,
+p99 4-5 (encode-preset noise only). Multi-scene 4.5s
+**144s -> 118s**, 108/108, audio MD5 identical, no text
+ghost. Peak RSS 642MB (<1GB; 2 parallel jobs share sessions,
+inference serialized — live-measure, do not claim proven).
+Proof: `proof/realistic-fast-v6.mp4`, `proof/fast-v6-*.png`,
+`proof/multiscene-fast-v6.mp4`.
+
+Live estimate: 93.6s x (29.0/40.6) ≈ **~67s** for the realistic
+5s job single; AI plates remain ~65% of the remaining time
+and are the floor on 0.5 vCPU without quality loss.

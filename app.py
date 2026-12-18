@@ -68,7 +68,7 @@ from starlette.background import BackgroundTask
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "200"))
 MAX_DURATION_S = float(os.environ.get("MAX_DURATION_S", "180"))
 CRF = os.environ.get("X264_CRF", "15")
-PRESET = os.environ.get("X264_PRESET", "veryfast")
+PRESET = os.environ.get("X264_PRESET", "superfast")
 # Job system (free hosts kill long HTTP requests, so work runs in a
 # background thread and the frontend polls progress). Heavy CPU work:
 # MAX_PARALLEL_JOBS run at once, a few more may queue, beyond that the
@@ -299,7 +299,10 @@ def _load_session(engine):
                 and os.path.getsize(path) == 28079181):
             _download_model(path, MODEL_URL, MODEL_SHA256)
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1  # same speed, less RAM
+    # 2 threads measured ~15-20% faster than 1 for MI-GAN on a
+    # 1.5-CPU box (7.5-7.9s vs 8.9-10.1s/run); 4 was slower.
+    opts.intra_op_num_threads = max(
+        1, int(os.environ.get("AI_THREADS", "2")))
     opts.inter_op_num_threads = 1
     # Without this the ONNX arena grows run after run
     # (measured 515MB -> 923MB peak on MI-GAN; LaMa 962MB -> 570MB
@@ -489,14 +492,18 @@ def analyze_samples(path, crop_box, box, samples=24):
         crop = frame[cy0:cy1, cx0:cx1]
         if crop.shape[0] != ch or crop.shape[1] != cw:
             return
-        grays.append(cv2.resize(
-            cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), None,
-            fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA))
+        grays.append(cv2.cvtColor(cv2.resize(
+            frame, None, fx=0.25, fy=0.25,
+            interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY))
         small.append(cv2.resize(crop, (cw // factor, ch // factor),
                                 interpolation=cv2.INTER_AREA)
                      if factor > 1 else crop.copy())
         indices.append(idx)
-        f = crop.astype(np.float32)
+        # Variance at half res for large crops (mask is dilated 9px
+        # afterwards, so +-2px edge precision does not matter);
+        # full-res float Welford was a measurable slice of analysis.
+        f = (crop[::2, ::2] if cw * ch > 60000 else crop) \
+            .astype(np.float32)
         count += 1
         if mean is None:
             mean = f.copy()
@@ -510,11 +517,13 @@ def analyze_samples(path, crop_box, box, samples=24):
         want = set(wanted)
         idx = 0
         while idx < total:
-            ok, frame = cap.read()
-            if not ok:
-                break
             if idx in want:
+                ok, frame = cap.read()
+                if not ok:
+                    break
                 take(frame, idx)
+            elif not cap.grab():  # skip retrieve/colour-convert
+                break
             idx += 1
     else:
         for idx in wanted:
@@ -527,6 +536,8 @@ def analyze_samples(path, crop_box, box, samples=24):
         return None
     std = np.sqrt(m2 / count).max(axis=2)
     del mean, m2
+    if std.shape != (ch, cw):  # half-res variance -> full-res mask
+        std = cv2.resize(std, (cw, ch), interpolation=cv2.INTER_LINEAR)
     region = np.zeros(std.shape, bool)
     region[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0] = True
     static = (std < 10) & region
@@ -762,6 +773,17 @@ class BoxCleaner:
             else:
                 self._static_ring_s = self._ring_s & ~self._dyn_s
             self._bg_template_s = None
+            # Precomputed once (was dilated again EVERY frame in
+            # _strip_centres and the front-object check — a large
+            # slice of the 12.9s/150-frame reuse cost, measured v6).
+            self._dyn_dil = cv2.dilate(
+                self._dynamic.astype(np.uint8),
+                np.ones((3, 3), np.uint8)) > 0
+            self._dyn_dil5 = cv2.dilate(
+                self._dynamic.astype(np.uint8),
+                np.ones((5, 5), np.uint8)) > 0
+            self._ring_dyn = self._ring & self._dyn_dil
+            self._fill_cache = {}
             # Mask bbox + boundary strips: the object interval where
             # it crosses the mask edge is what the shifted segment
             # must line up with, so track position there directly.
@@ -803,19 +825,21 @@ class BoxCleaner:
         at the mask boundary."""
         if self._bg_template_s is None:
             return {}
-        # Full-res object mask in ring only (crop is small).
-        d = np.abs(crop.astype(np.int16)
-                   - self._bg_template.astype(np.int16)).max(axis=2)
-        a = (d > 30) & self._ring & \
-            (cv2.dilate(self._dynamic.astype(np.uint8),
-                        np.ones((3, 3), np.uint8)) > 0)
+        # Object mask only inside the four edge strips (was a
+        # full-crop int16 diff + dilation every frame, v6 profile).
         x0, y0, x1, y1 = self._mask_bbox
-        strips = {
-            "top": a[max(0, y0 - 14):max(0, y0 - 2), :],
-            "bottom": a[y1 + 2:y1 + 14, :],
-            "left": a[:, max(0, x0 - 14):max(0, x0 - 2)],
-            "right": a[:, x1 + 2:x1 + 14],
+        bands = {
+            "top": (slice(max(0, y0 - 14), max(0, y0 - 2)), slice(None)),
+            "bottom": (slice(y1 + 2, y1 + 14), slice(None)),
+            "left": (slice(None), slice(max(0, x0 - 14), max(0, x0 - 2))),
+            "right": (slice(None), slice(x1 + 2, x1 + 14)),
         }
+        strips = {}
+        for edge, (ys_, xs_) in bands.items():
+            d = np.abs(crop[ys_, xs_].astype(np.int16)
+                       - self._bg_template[ys_, xs_].astype(np.int16)
+                       ).max(axis=2)
+            strips[edge] = (d > 30) & self._ring_dyn[ys_, xs_]
         out = {}
         for edge, strip in strips.items():
             if strip.size == 0:
@@ -900,6 +924,7 @@ class BoxCleaner:
             self._bg_template = ref_crop
             self._bg_template_s = ref_s
         self._bg_plate = bg
+        self._fill_cache = {}
         self._seg_rgb = plate
         self._seg_alpha = cv2.GaussianBlur(seg, (0, 0), 1.2).astype(
             np.float32) / 255.0
@@ -1006,43 +1031,63 @@ class BoxCleaner:
             dy = 0.0
         dx = float(np.clip(dx, -self.cw, self.cw))
         dy = float(np.clip(dy, -self.ch, self.ch))
-        fill = self._bg_plate.astype(np.float32)
-        if self._seg_area and (strips or area > 0):
-            shift = np.float32([[1, 0, dx], [0, 1, dy]])
-            seg_rgb = cv2.warpAffine(self._seg_rgb, shift,
-                                     (self.cw, self.ch),
-                                     flags=cv2.INTER_LINEAR,
-                                     borderMode=cv2.BORDER_CONSTANT)
-            seg_a = cv2.warpAffine(self._seg_alpha, shift,
-                                   (self.cw, self.ch),
-                                   flags=cv2.INTER_LINEAR,
-                                   borderMode=cv2.BORDER_CONSTANT)
-            a3 = seg_a[:, :, None]
-            fill = seg_rgb.astype(np.float32) * a3 + fill * (1 - a3)
+        # v6 speed: all per-frame float work only inside the changed
+        # sub-rectangle (mask bbox + feather), not the whole context
+        # crop; segment shift quantized to whole px and the shifted
+        # fill cached (object moves slowly, most frames repeat).
+        sx0, sy0, sx1, sy1 = self.sx0, self.sy0, self.sx1, self.sy1
+        key = (int(round(dx)), int(round(dy)),
+               bool(strips or area > 0))
+        fill = self._fill_cache.get(key)
+        if fill is None:
+            fill = self._bg_plate[sy0:sy1, sx0:sx1].astype(np.float32)
+            if self._seg_area and key[2]:
+                shift = np.float32([[1, 0, key[0] - sx0],
+                                    [0, 1, key[1] - sy0]])
+                seg_rgb = cv2.warpAffine(
+                    self._seg_rgb, shift, (sx1 - sx0, sy1 - sy0),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT)
+                seg_a = cv2.warpAffine(
+                    self._seg_alpha, shift, (sx1 - sx0, sy1 - sy0),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT)
+                a3 = seg_a[:, :, None]
+                fill = seg_rgb.astype(np.float32) * a3 + fill * (1 - a3)
+            if len(self._fill_cache) > 64:
+                self._fill_cache.clear()
+            self._fill_cache[key] = fill
+        else:
+            fill = fill.copy()
+        crop_sub = crop[sy0:sy1, sx0:sx1]
         # Object in FRONT of the logo: pixels inside the mask that
         # no longer look like the logo template are original object
         # pixels and must stay untouched (never blurred/filled).
-        d = np.abs(crop.astype(np.int16)
-                   - self._median.astype(np.int16)).max(axis=2)
+        d = np.abs(crop_sub.astype(np.int16)
+                   - self._median[sy0:sy1, sx0:sx1].astype(np.int16)
+                   ).max(axis=2)
         # Gate by the dynamic map + opening: the median template
         # is built from downscaled samples, so sharp static logo
         # text edges diff >28 against the blurred median and were
         # restored as a readable logo ghost (measured v5). A real
         # front object is dynamic across samples and a solid blob;
         # logo text is static and thin outlines.
-        dyn = cv2.dilate(self._dynamic.astype(np.uint8),
-                         np.ones((5, 5), np.uint8)) > 0
-        front = ((d > 28) & (self.mask > 0) & dyn).astype(np.uint8) * 255
+        front = ((d > 28) & (self.mask[sy0:sy1, sx0:sx1] > 0)
+                 & self._dyn_dil5[sy0:sy1, sx0:sx1]
+                 ).astype(np.uint8) * 255
         front = cv2.morphologyEx(front, cv2.MORPH_OPEN,
                                  np.ones((5, 5), np.uint8))
         if front.any():
             fa = cv2.GaussianBlur(front, (0, 0), 1.0).astype(
                 np.float32) / 255.0
             fa3 = fa[:, :, None]
-            fill = crop.astype(np.float32) * fa3 + fill * (1 - fa3)
-        blended = fill * self.alpha3 + \
-            crop.astype(np.float32) * (1 - self.alpha3)
-        return blended.astype(np.uint8)
+            fill = crop_sub.astype(np.float32) * fa3 + fill * (1 - fa3)
+        out = crop.copy()
+        alpha = self.alpha3[sy0:sy1, sx0:sx1]
+        out[sy0:sy1, sx0:sx1] = (
+            fill * alpha + crop_sub.astype(np.float32) * (1 - alpha)
+        ).astype(np.uint8)
+        return out
 
     # ------------------------------------------------ legacy path
     def _clean_legacy(self, crop):
@@ -1061,8 +1106,17 @@ class BoxCleaner:
             self.prev_gray = None
         if self.prev_clean is not None:
             try:
+                # Flow at half res, scaled up (v6): Farneback on the
+                # full crop was the legacy path's main non-AI cost;
+                # warp only guides the fill, ring gate catches smear.
+                pg = cv2.resize(self.prev_gray, None, fx=0.5, fy=0.5,
+                                interpolation=cv2.INTER_AREA)
+                cg = cv2.resize(gray, None, fx=0.5, fy=0.5,
+                                interpolation=cv2.INTER_AREA)
                 flow = cv2.calcOpticalFlowFarneback(
-                    self.prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+                    pg, cg, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+                flow = cv2.resize(flow, (gray.shape[1], gray.shape[0]),
+                                  interpolation=cv2.INTER_LINEAR) * 2.0
                 if self._grid is None:
                     hh, ww = gray.shape
                     self._grid = np.meshgrid(
@@ -1096,9 +1150,14 @@ class BoxCleaner:
             filled[keep] = crop[keep]
         self.prev_clean = filled.copy()
         self.prev_gray = gray
-        blended = filled.astype(np.float32) * self.alpha3 + \
-            crop.astype(np.float32) * (1 - self.alpha3)
-        return blended.astype(np.uint8)
+        out = crop.copy()
+        sx0, sy0, sx1, sy1 = self.sx0, self.sy0, self.sx1, self.sy1
+        alpha = self.alpha3[sy0:sy1, sx0:sx1]
+        out[sy0:sy1, sx0:sx1] = (
+            filled[sy0:sy1, sx0:sx1].astype(np.float32) * alpha
+            + crop[sy0:sy1, sx0:sx1].astype(np.float32) * (1 - alpha)
+        ).astype(np.uint8)
+        return out
 
     def clean_crop(self, frame):
         """Return the blended crop only (no full-frame copy)."""
@@ -1236,7 +1295,7 @@ def _encode_args(info, out):
            # low-RAM encoder settings (measured 145MB -> 95MB;
            # CRF unchanged, file a bit larger)
            "-x264-params",
-           "threads=1:rc-lookahead=0:sync-lookahead=0:ref=1:"
+           "threads=2:rc-lookahead=0:sync-lookahead=0:ref=1:"
            "bframes=0:aq-mode=0",
            "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
     if info["duration"] > 0:
