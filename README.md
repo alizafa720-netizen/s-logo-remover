@@ -417,3 +417,79 @@ mode can soften inside the box. MAT/ZITS not adopted: no
 maintained small ONNX export found that beats LaMa within 1GB;
 quantized LaMa (37MB int4/int8) constant-folds to fp32 at load,
 so RAM saving is download-only.
+
+## Hybrid v5 — speed/quality balance (2026-12-18)
+
+Live failure: LaMa-everywhere (v4) on Cloady 0.5vCPU/1GB reached
+only 26% after 497s on the realistic 5s hand video (~30min
+projected). Diagnosis (instrumented local run, same box
+x=0.60,y=0.80,w=0.40,h=0.19): plate reuse was NOT running. At
+frame 0 the strip-width stale check read the hand span as 393px
+vs reference 243px (static-ring diff exactly 0 — background had
+not changed), recomputed plates; that recompute overwrote the
+median template with the current frame first, so object
+extraction saw zero diff and extracted no segment; frame 1
+"object arrived" staled again and reuse fell to legacy for the
+whole job: **22 AI runs instead of 2**. Per-run live cost from
+that job ~40s LaMa vs ~8s MI-GAN (MI-GAN: 82s single on blitz,
+~195s for 2 concurrent on Cloady, same 22-run legacy path).
+
+Fixes:
+- **Plate-stale only on real background change** (static-ring
+  diff / scene cut). Object shape/arrival no longer stales:
+  segment shifts to the tracked position, front object keeps
+  original pixels. Recompute computes plates before updating
+  the median template; segment extraction is skipped if the
+  "object" reads as >40% of crop (old-scene median after a cut).
+- **Strip centre = largest contiguous run**, not span of all
+  hits (wide-crop span misplaced the segment).
+- **Front-object gate**: dynamic-map + 5x5 opening. The median
+  template is built from downscaled samples, so sharp static
+  logo text edges diffed >28 against the blurred median and
+  were restored as a readable logo ghost; a real front object
+  is dynamic and a solid blob, logo text is static/thin.
+- **Hybrid engine** (`INPAINT_ENGINE=auto`, force still works
+  with lama|migan|opencv): LaMa only when box <=3% of frame
+  (`LAMA_MAX_BOX_FRAC`) AND estimated AI runs <=3
+  (`LAMA_MAX_AI_RUNS`) — photo, small logo on static background
+  (plate reuse, ~2 runs). Large box or many keyframe runs ->
+  MI-GAN with all v4 quality fixes. Thresholds from measured
+  boxes: cheena/multiscene small logo ~1.2-1.9% of frame,
+  realistic large box 7.4-9.2%; 3 LaMa runs ~2min live is the
+  "full fast" budget. Both sessions cached, inference
+  serialized; sessions stay loaded between plates/jobs
+  (`AI_KEEP_LOADED=0` restores unload for 512MB hosts) —
+  unloading forced a 208MB LaMa session reload per recompute
+  and killed a parallel job's session.
+- Health `engine` now reports `hybrid-auto` in auto mode; job
+  stats carry chosen `engine`, `est_ai_runs`, `box_frac`.
+
+Proof (local, CPU-throttled; ratios are the measure):
+- Realistic 5s 720x1280, live box: **reuse, 2 AI runs,
+  0 recomputes, MI-GAN, 40-42s local** (legacy MI-GAN same box
+  225.7s/22 runs; LaMa legacy ~30min projected live). Live
+  estimate: 2 MI-GAN runs + decode/encode, well under the
+  82s blitz / ~195s 2-concurrent Cloady legacy numbers —
+  target <2-3min single job with large margin. 150/150
+  frames, 720x1280, 30fps, 5.000s, audio MD5 identical.
+  Frames 1.9s/2.8s viewed: logo gone, no text ghost, hand
+  sharp original; small known artifact where the arm was
+  fully hidden behind the opaque logo (arm notch/white mark
+  at 2.8s — that hidden part is AI-guessed).
+  Proof: `proof/realistic-hybrid-v5.mp4`,
+  `proof/realistic-hybrid-v5-1.9.png`, `-2.8.png`.
+- Multi-scene 4.5s (small logo, moving bg, est 14 runs):
+  auto -> MI-GAN legacy, 15 runs, 144s local throttled
+  (LaMa would be 15 x ~40s live = ~10min+). Frames
+  0.7/2.2/3.8s viewed: logo text ghost gone in all 3 scenes
+  with v4 fixes; fill area is softer than surroundings on
+  busy texture (honest limit, no ajeeb text nishan).
+  108/108 frames, 480x854, 24fps, 4.500s, audio MD5 same.
+  Proof: `proof/multiscene-hybrid-v5.mp4`,
+  `proof/multiscene-migan-v4-*.png`.
+- Small-box photo path: auto -> LaMa, 1 run, 27.1s local
+  throttled incl. session load. `proof/smallbox-lama-photo.png`.
+- Peak RSS local: realistic job ~606MB, multi-scene ~644MB,
+  LaMa photo ~599MB (process peak incl. kept-loaded session;
+  under the 1GB host, but 2 parallel jobs + both sessions
+  cached must be live-measured — do not claim proven).

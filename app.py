@@ -14,10 +14,12 @@ Engine (v2, after cheena rejected the blur patch on his real video):
    never change are the logo; pixels that change (the hand) are kept
    as untouched original. Only the static logo pixels are filled, so
    a hand crossing the box stays sharp and original.
-2. MI-GAN AI inpainting (ONNX, 28MB model downloaded once at runtime)
-   fills the logo area with reconstructed texture/structure instead
-   of the old OpenCV blur. OpenCV Telea/NS+Laplace remains as
-   fallback if the model cannot download/load.
+2. AI inpainting fills the logo area with reconstructed
+   texture/structure instead of the old OpenCV blur. Hybrid v5:
+   LaMa (cleanest, ~40s/run on the 0.5vCPU host) only for a small
+   box with few estimated AI runs; MI-GAN (~8s/run live, v4
+   quality fixes) for large boxes / many keyframe runs. OpenCV
+   Telea/NS+Laplace remains as fallback. See README v5.
 
 Speed (v3): the logo is static and usually the background behind it
 is too, so running the AI every 5 frames (30 runs for a 5s video,
@@ -74,9 +76,26 @@ PRESET = os.environ.get("X264_PRESET", "veryfast")
 MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "4"))
 JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "1800"))  # result kept 30 min
-# AI inpainting: "auto" = LaMa ONNX (stronger, cleaner fill) if it
-# loads, else MI-GAN, else OpenCV. Force with lama|migan|opencv.
+# AI inpainting: "auto" = HYBRID (v5, after LaMa-everywhere took
+# ~30min projected for a 5s video on Cloady 0.5vCPU: one LaMa run
+# there costs ~40s, MI-GAN ~8s). LaMa (cleanest fill) only where it
+# is affordable: small logo box AND few estimated AI runs (photo,
+# plate-reuse static background). Large box / many keyframe runs ->
+# MI-GAN with the v4 quality fixes (box margin, scene-cut, mask
+# dilation, colour match), which is ~5x faster per run live.
+# Force with lama|migan|opencv.
 INPAINT_ENGINE = os.environ.get("INPAINT_ENGINE", "auto").lower()
+# Hybrid thresholds, from measured live per-run costs (above):
+# cheena's small bottom-right logo box ~1.2% of frame; the large
+# realistic hand-test box ~7.6%. 3% separates them with margin.
+LAMA_MAX_BOX_FRAC = float(os.environ.get("LAMA_MAX_BOX_FRAC", "0.03"))
+# 3 LaMa runs ~2min live + decode/encode; more than that and the
+# job stops feeling "full fast" however clean the fill is.
+LAMA_MAX_AI_RUNS = int(os.environ.get("LAMA_MAX_AI_RUNS", "3"))
+# Keep AI sessions loaded between plates/jobs (1GB host): unloading
+# after plates forced a full 208MB LaMa session reload on every
+# recompute/fallback. Set AI_KEEP_LOADED=0 on a 512MB host.
+AI_KEEP_LOADED = os.environ.get("AI_KEEP_LOADED", "1") != "0"
 # Legacy (moving-background) AI keyframe interval. 8 with LaMa:
 # flow-warp ring diff stays ~1-2 on panning scenes (measured), and
 # scene cuts / warp failure force an immediate keyframe anyway.
@@ -209,12 +228,25 @@ def inpaint_crop_opencv(crop, mask):
 # ONE shared session for all jobs + serialized inference: LaMa peak
 # ~570MB process RSS (mallopt + arena off, measured), so 2 parallel
 # jobs on the 1GB host share the model instead of doubling it.
-_ai_session = None
-_ai_engine = None        # "lama" | "migan"
+_ai_sessions = {}        # engine -> session (hybrid: both cached)
 _ai_failed = set()       # engines that failed to load
 _ai_lock = threading.Lock()
 _ai_infer_lock = threading.Lock()
-ENGINE_USED = "opencv-inpaint"  # updated once an AI model loads
+ENGINE_USED = "hybrid-auto" if INPAINT_ENGINE == "auto" \
+    else INPAINT_ENGINE + "-ai"
+
+
+def choose_engine(box, W, H, est_ai_runs):
+    """Hybrid engine choice for one job (see INPAINT_ENGINE note).
+    box is pixel coords; est_ai_runs is the expected number of AI
+    runs for the whole job (2 for plate reuse, frames/keyframe
+    interval for legacy, 1 for a photo)."""
+    if INPAINT_ENGINE in ("lama", "migan", "opencv"):
+        return INPAINT_ENGINE
+    box_frac = max(0, (box[2] - box[0]) * (box[3] - box[1])) / max(1, W * H)
+    if box_frac <= LAMA_MAX_BOX_FRAC and est_ai_runs <= LAMA_MAX_AI_RUNS:
+        return "lama"
+    return "migan"
 
 
 def _model_dir():
@@ -280,44 +312,45 @@ def _load_session(engine):
                                 providers=["CPUExecutionProvider"])
 
 
-def _get_ai_session():
-    """Lazy-load the strongest available AI once, shared by all
-    jobs. Returns (engine, session) or (None, None) -> OpenCV."""
-    global _ai_session, _ai_engine, ENGINE_USED
-    if INPAINT_ENGINE == "opencv":
+def _get_ai_session(engine=None):
+    """Lazy-load one AI engine, cached and shared by all jobs.
+    Hybrid auto: the job's chosen engine, falling back to the
+    other AI, then OpenCV. Returns (engine, session) or
+    (None, None) -> OpenCV."""
+    global ENGINE_USED
+    if INPAINT_ENGINE == "opencv" or engine == "opencv":
         return None, None
-    if _ai_session is not None:
-        return _ai_engine, _ai_session
-    order = ["lama", "migan"] if INPAINT_ENGINE == "auto" \
-        else [INPAINT_ENGINE]
+    if engine in _ai_sessions:
+        return engine, _ai_sessions[engine]
+    if engine in ("lama", "migan"):
+        order = [engine, "migan" if engine == "lama" else "lama"]
+    elif INPAINT_ENGINE in ("lama", "migan"):
+        order = [INPAINT_ENGINE]
+    else:
+        order = ["lama", "migan"]
     with _ai_lock:
-        if _ai_session is not None:
-            return _ai_engine, _ai_session
-        for engine in order:
-            if engine in _ai_failed:
+        for eng in order:
+            if eng in _ai_sessions:
+                return eng, _ai_sessions[eng]
+            if eng in _ai_failed:
                 continue
             try:
-                _ai_session = _load_session(engine)
-                _ai_engine = engine
-                ENGINE_USED = engine + "-ai"
-                return _ai_engine, _ai_session
+                _ai_sessions[eng] = _load_session(eng)
+                if INPAINT_ENGINE != "auto":
+                    ENGINE_USED = eng + "-ai"
+                return eng, _ai_sessions[eng]
             except Exception:
-                _ai_failed.add(engine)
-                _ai_session = None
-                _ai_engine = None
+                _ai_failed.add(eng)
     return None, None
 
 
 def _unload_ai_session():
-    """Free the ONNX session between video passes so the encode
-    pass (decoder + encoder children) fits easily. Waits for any
-    in-flight inference (parallel job) instead of racing it; the
-    model file stays cached on disk."""
-    global _ai_session, _ai_engine
+    """Free the ONNX sessions (512MB-host mode, AI_KEEP_LOADED=0).
+    Waits for any in-flight inference (parallel job) instead of
+    racing it; model files stay cached on disk."""
     with _ai_infer_lock:
         with _ai_lock:
-            _ai_session = None
-            _ai_engine = None
+            _ai_sessions.clear()
     _malloc_trim()
 
 
@@ -396,11 +429,12 @@ def _inpaint_migan(session, crop, mask):
     return filled
 
 
-def inpaint_crop(crop, mask):
-    """Fill mask area with the strongest AI available (LaMa, else
-    MI-GAN, else OpenCV). Inference is serialized across parallel
-    jobs so the shared session's RAM is spent once."""
-    engine, session = _get_ai_session()
+def inpaint_crop(crop, mask, engine=None):
+    """Fill mask area with the job's chosen AI (hybrid auto, see
+    choose_engine; None = strongest available). Inference is
+    serialized across parallel jobs so the shared sessions' RAM
+    is spent once."""
+    engine, session = _get_ai_session(engine)
     if session is None:
         return inpaint_crop_opencv(crop, mask)
     try:
@@ -652,8 +686,11 @@ class BoxCleaner:
     in between."""
 
     def __init__(self, W, H, box, mask_override=None, analysis=None,
-                 crop_box=None, pre_expanded=False):
+                 crop_box=None, pre_expanded=False, engine=None):
         self.W, self.H = W, H
+        # Hybrid: caller passes the job's engine; default by box
+        # size assuming few runs (photo / direct use).
+        self.engine = engine or choose_engine(box, W, H, 1)
         if not pre_expanded:
             box = _expand_box(box, W, H)
         self.x0, self.y0, self.x1, self.y1 = box
@@ -789,8 +826,16 @@ class BoxCleaner:
                 else strip.shape[1]
             hit = np.where(cols >= max(3, depth // 2))[0]
             if len(hit) >= 4:
-                out[edge] = (float(hit.mean()),
-                             float(hit.max() - hit.min() + 1))
+                # Largest CONTIGUOUS run, not the span of all hits:
+                # in a wide crop the arm plus unrelated dynamic
+                # bits spanned 393px and the segment shift landed
+                # off the arm (measured v5, arm notch at 1.9s).
+                breaks = np.where(np.diff(hit) > 3)[0]
+                runs = np.split(hit, breaks + 1)
+                run = max(runs, key=len)
+                if len(run) >= 4:
+                    out[edge] = (float(run.mean()),
+                                 float(run.max() - run.min() + 1))
         return out
 
     def _compute_plates(self, ref_crop):
@@ -799,7 +844,7 @@ class BoxCleaner:
         plate B (logo + object at its reference position filled,
         object gone). The object segment is where P and B differ
         inside the mask."""
-        plate = inpaint_crop(ref_crop, self.mask)
+        plate = inpaint_crop(ref_crop, self.mask, self.engine)
         self.ai_runs += 1
         ref_s = ref_crop[::2, ::2].astype(np.int16)
         # Object at its reference position (vs median template),
@@ -809,7 +854,12 @@ class BoxCleaner:
         # real background context (measured: path = 70% of crop).
         obj_s = self._object_mask_s(ref_s, template_s=self._median_s)
         dyn_ring = self._dynamic & self._ring
-        if dyn_ring.sum() > 0.002 * self.cw * self.ch and obj_s.any():
+        # Guard: after a scene cut the median is the OLD scene, so
+        # "object" can read as most of the crop; masking that for
+        # the background plate leaves the AI no context. Skip the
+        # segment then (front-object pixels still stay original).
+        if dyn_ring.sum() > 0.002 * self.cw * self.ch and obj_s.any() \
+                and obj_s.mean() < 0.40:
             obj_full = cv2.resize(obj_s.astype(np.uint8),
                                   (self.cw, self.ch),
                                   interpolation=cv2.INTER_NEAREST) > 0
@@ -817,7 +867,7 @@ class BoxCleaner:
             grown = cv2.dilate(obj_full.astype(np.uint8),
                                np.ones((15, 15), np.uint8)) > 0
             mask2[grown] = 255
-            bg_full = inpaint_crop(ref_crop, mask2)
+            bg_full = inpaint_crop(ref_crop, mask2, self.engine)
             self.ai_runs += 1
             self._bg_template = bg_full
             self._bg_template_s = bg_full[::2, ::2].astype(np.int16)
@@ -830,6 +880,12 @@ class BoxCleaner:
                                    np.ones((9, 9), np.uint8))
             seg = cv2.morphologyEx(seg, cv2.MORPH_OPEN,
                                    np.ones((5, 5), np.uint8))
+            # Fill interior holes: where plate and bg plate happen
+            # to match inside the arm, the segment had a notch and
+            # the shifted arm showed a bite at 2.8s (measured v5).
+            contours, _ = cv2.findContours(seg, cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(seg, contours, -1, 255, cv2.FILLED)
             seg[self.mask == 0] = 0
             # Keep only the largest component (the object segment);
             # small AI artifacts elsewhere in the plate would
@@ -856,10 +912,12 @@ class BoxCleaner:
         self._ref_strips = self._strip_centres(ref_crop)
         self._ref_crop_s = ref_s
         self._last_plate_frame = self.frame_no
-        # AI idle until a recompute is triggered: unload so the
-        # streaming pass runs at low RAM (reload is <1s, model file
-        # stays cached). Legacy mode keeps the session loaded.
-        _unload_ai_session()
+        # Keep the session loaded (1GB host): unloading here forced
+        # a full LaMa session reload on every recompute/fallback,
+        # and killed a parallel job's session too. 512MB hosts set
+        # AI_KEEP_LOADED=0 to unload for the streaming pass.
+        if not AI_KEEP_LOADED:
+            _unload_ai_session()
 
     def _plate_stale(self, crop_s, obj, strips):
         """Decide whether the plates no longer match this frame:
@@ -883,19 +941,20 @@ class BoxCleaner:
                 if float(np.median(ring_d)) > 12 or \
                         float((ring_d > 25).mean()) > 0.35:
                     return True
-        area, cx, cy, _ = obj
-        ref_area = self._ref_obj[0]
-        ring_area = max(1, int(self._ring_s.sum()))
-        if ref_area < 0.002 * ring_area:
-            # No object at plate time; one arriving needs a segment
-            # extracted from a frame that has it.
-            return area > 0.01 * ring_area and self._seg_area == 0
-        # Object interval width at the mask edge changed a lot:
-        # the segment shape no longer fits the object.
-        for edge, (centre, width) in strips.items():
-            ref = self._ref_strips.get(edge)
-            if ref and width > 1.45 * ref[1] and width > 12:
-                return True  # grew; shrink is usually edge clipping
+        # NOTE (v5, measured false trigger): object-shape checks
+        # used to stale the plates here — strip "width" is the span
+        # of hit columns across the whole crop, so a large hand in
+        # a wide crop read 393px vs the reference 243px at frame 0
+        # (ring diff exactly 0: background had NOT changed), the
+        # recompute then extracted no segment (median overwritten
+        # with the current frame), frame 1 "object arrived" staled
+        # again, and plate reuse fell to legacy for the whole job:
+        # 22 AI runs instead of 2, ~30min projected live with LaMa.
+        # Object shape/arrival is handled without new plates: the
+        # segment shifts to the tracked position and any object in
+        # FRONT of the logo keeps original pixels. Only a real
+        # background change (static-ring diff / scene cut above)
+        # recomputes plates.
         return False
 
     def _clean_reuse(self, crop):
@@ -913,12 +972,14 @@ class BoxCleaner:
                 self.prev_clean = None
                 return self._clean_legacy(crop)
             self.recomputes += 1
-            # New reference: this frame. Median template follows the
-            # new background so tracking stays meaningful; the logo
-            # inside the mask is unchanged by a scene change.
+            # New reference: this frame. Compute plates BEFORE
+            # updating the median template: overwriting it with the
+            # current frame first made object extraction see zero
+            # difference, so no segment was ever extracted on a
+            # recompute (measured, v5 diagnosis).
+            self._compute_plates(crop)
             self._median = crop.copy()
             self._median_s = crop_s.copy()
-            self._compute_plates(crop)
             obj = self._object_stats(crop_s)
             strips = self._strip_centres(crop)
         area, cx, cy, _ = obj
@@ -963,7 +1024,17 @@ class BoxCleaner:
         # pixels and must stay untouched (never blurred/filled).
         d = np.abs(crop.astype(np.int16)
                    - self._median.astype(np.int16)).max(axis=2)
-        front = ((d > 28) & (self.mask > 0)).astype(np.uint8) * 255
+        # Gate by the dynamic map + opening: the median template
+        # is built from downscaled samples, so sharp static logo
+        # text edges diff >28 against the blurred median and were
+        # restored as a readable logo ghost (measured v5). A real
+        # front object is dynamic across samples and a solid blob;
+        # logo text is static and thin outlines.
+        dyn = cv2.dilate(self._dynamic.astype(np.uint8),
+                         np.ones((5, 5), np.uint8)) > 0
+        front = ((d > 28) & (self.mask > 0) & dyn).astype(np.uint8) * 255
+        front = cv2.morphologyEx(front, cv2.MORPH_OPEN,
+                                 np.ones((5, 5), np.uint8))
         if front.any():
             fa = cv2.GaussianBlur(front, (0, 0), 1.0).astype(
                 np.float32) / 255.0
@@ -1017,7 +1088,7 @@ class BoxCleaner:
                 if float(np.median(rd[ring])) > 16:
                     keyframe = True
         if keyframe:
-            filled = inpaint_crop(crop, self.mask)
+            filled = inpaint_crop(crop, self.mask, self.engine)
             self.ai_runs += 1
         else:
             filled = warped
@@ -1290,9 +1361,17 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
     except Exception:
         analysis = None
     mask = analysis["mask"] if analysis else None
+    # Hybrid engine: plate reuse needs ~2 AI runs; legacy needs a
+    # keyframe every AI_KEYFRAME_EVERY frames. LaMa only for a
+    # small box with few runs, else MI-GAN (see choose_engine).
+    reuse = bool(REUSE_FILL and analysis is not None
+                 and not analysis["moving_bg"])
+    est_ai_runs = 2 if reuse else max(
+        1, -(-max(total, 1) // AI_KEYFRAME_EVERY))
+    engine = choose_engine(box, W, H, est_ai_runs)
     cleaner = BoxCleaner(W, H, box, mask_override=mask,
                          analysis=analysis, crop_box=crop_box,
-                         pre_expanded=True)
+                         pre_expanded=True, engine=engine)
     if progress_cb:
         progress_cb(8)
     sx0, sy0, sx1, sy1 = cleaner.sx0, cleaner.sy0, cleaner.sx1, cleaner.sy1
@@ -1357,9 +1436,15 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
             stats.update({"mode": cleaner.mode,
                           "ai_runs": cleaner.ai_runs,
                           "recomputes": cleaner.recomputes,
-                          "frames": frames})
+                          "frames": frames,
+                          "engine": engine,
+                          "est_ai_runs": est_ai_runs,
+                          "box_frac": round(
+                              (box[2] - box[0]) * (box[3] - box[1])
+                              / max(1, W * H), 4)})
         del cleaner, mask, analysis
-        _unload_ai_session()
+        if not AI_KEEP_LOADED:
+            _unload_ai_session()
         # ---- pass B: composite + encode (AI idle)
         written = _pass_b_overlay(
             path, out, info, tmp_path, sx1 - sx0, sy1 - sy0,
