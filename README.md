@@ -304,3 +304,116 @@ host is that weak, lower `MAX_DURATION_S` (e.g. 60) and
 `MAX_UPLOAD_MB` (e.g. 100). Also confirm the host allows background
 threads to keep running between polls and has writable temp disk
 for upload+result (a few hundred MB).
+
+## Heavy free host hunt (2026-12-18, public launch)
+
+Cheena's order: server heavy karo — no sleep for first user, fast,
+10-12 users at once if genuinely possible, free only, no card.
+Checked against providers' own docs/pricing on 2026-12-18:
+
+| Host | Free specs | Sleep | Card | Verdict |
+|---|---|---|---|---|
+| blitz.cloud (current) | 5 apps, 512MB reserved pool shared, burst ceiling 3GB, ~0.5 core fair-use | 30 min idle, only browser visit wakes (API/program requests get 503, do not wake) | No | Fallback only; first user after idle waits/errors |
+| Hugging Face Spaces | CPU Basic 2 vCPU / 16GB / 50GB ephemeral | 48h idle | PRO $9/mo required to CREATE Docker/Gradio Space (official docs); free account = static + up to 2 ZeroGPU Gradio (account 30+ days; cheena's `shaheer720` created 2026-12-05, too young + Gradio-only + visitor quota) | REJECTED — not free anymore |
+| **Cloady** | **0.5 vCPU / 1GB RAM / 5GB disk, Docker from GitHub, cloady.io HTTPS** | **Paused only after 7 days without traffic** | **No** | **CHOSEN to try** — limits: 4 CPU-hours/month, 360 GB-hours memory, 10GB outbound traffic, 1M requests; past 100% apps stop till next month. One free workspace per person (terms) |
+| Render | 512MB / 0.1 CPU, 750h/mo | 15 min | Card demanded on cheena's account ($1 auth, seen 2026-12-04/14) | Rejected |
+| Koyeb | 512MB / 0.1 vCPU | 1h scale-to-zero | Yes ($29 hold) | Rejected |
+| Northflank Sandbox | up to $20/mo resources, always-on | Never | Payment method required | Rejected (card) |
+| Fly.io | $1 credit 7 days no card; $5/mo with card | — | Yes for monthly | Rejected (trial/card) |
+| Railway | $5/mo usage, 0.5GB/1vCPU per service | 5-10 min idle | No | Trial-credit class; sleeps; S Upscale already uses Railway trial |
+| Modal | $30/mo credits | scale-to-zero | Only $1/mo without card, rest needs payment method | Rejected |
+| Leapcell | 3 vCPU/4GB serverless | scale-to-zero, cold start | No | 3 GB-hours/mo + 2GB egress — exhausts almost immediately |
+| Serv00 | 512MB RAM, 3GB SSD, SSH | login every 90 days | No | Same RAM as blitz, FreeBSD/no Docker, approval pending for other site |
+| Oracle / GCP | big always-free | Never | Card required (Oracle signup stopped at card) | Rejected |
+
+Honest ceiling: **no free no-card host gives 10-12 concurrent
+MI-GAN video jobs.** Each job peaks ~400MB RAM; 12 at once needs
+~5GB RAM + many cores. Cloady 1GB allows **2 parallel jobs**
+(MAX_PARALLEL_JOBS=2, ~800MB peak) + queue (MAX_QUEUED_JOBS=12),
+rest get Roman Urdu busy message. CPU is shared 0.5 vCPU, so 2
+parallel jobs each run slower; monthly 4 CPU-hours caps total
+volume (rough estimate only: at ~40 CPU-seconds per 5s job,
+~300+ short jobs/month; measure live). 10GB traffic caps downloads.
+
+Deploy plan (browser step — signup is Google/GitHub/email-code):
+1. cloady.com sign in (Google), create workspace.
+2. New application → paste GitHub repo URL
+   `https://github.com/alizafa720-netizen/s-logo-remover`
+   (public, Dockerfile auto-detected; default service size is
+   exactly 0.5 vCPU / 1GB = free threshold — do NOT scale up).
+3. Region: a FREE-TIER region (Germany EU1 / US East USE1 /
+   US West USW1 per docs; trial regions stop after 1 month).
+   Confirm deploy page shows FREE plan / $0 before deploying.
+4. Env: `MAX_PARALLEL_JOBS=2`, `MAX_QUEUED_JOBS=12`,
+   `MAX_DURATION_S=60`, `MAX_UPLOAD_MB=100`. Port: app reads
+   `PORT` env (Dockerfile default 8000) — set listening port to
+   match what Cloady assigns/expects.
+5. Verify /health engine=migan-ai, run realistic job + 2-3
+   concurrent jobs, measure times, view frame.
+6. Frontend: Cloudflare Pages (never sleeps) with
+   `API_BASE="https://<app>.cloady.io"` for one clean public link;
+   keep blitz site untouched as fallback until proven.
+
+## Quality v4 — LaMa stronger AI + anti-nishan fixes (2026-12-18)
+
+Cheena's real output (13s, 480x854, multi-scene, moving camera,
+small semi-transparent bottom-right logo) came back with a smudged
+text-like artifact ("ajeeb nishan") where the logo was. Diagnosis
+on that file: static-mask fraction ~0 (background changes every
+scene) -> full-box legacy path; tight box leaves logo edge pixels
+in the AI context ring and MI-GAN reconstructs text-like smudge;
+flow warp across scene cuts smears the previous scene's fill;
+MI-GAN fill on busy texture is soft/patchy. Reproduced on a new
+multi-scene test (`test/make-multiscene.py`: 3 scenes, cuts, pan,
+semi-transparent "Sora" logo bottom-right, tight box): before =
+text ghost + smudge patch in scenes 2-3 (`proof/multiscene-before.mp4`).
+
+Fixes:
+- **LaMa (big-lama) primary AI** (`INPAINT_ENGINE=auto` -> lama,
+  else migan, else opencv; force with lama|migan|opencv).
+  208MB ONNX (Carve-Photos export, Apache-2.0, SHA-256 verified,
+  downloaded once like MI-GAN). Fixed 512x512 input; crop is
+  reflect-padded square so edge logos get context on all sides.
+  Single-frame fills on cheena's artifact frames and the
+  multi-scene frames are visibly cleaner than MI-GAN (no text
+  ghost). RAM: naive load peaked **962MB** process RSS; with
+  mallopt mmap-threshold + arena off **570MB**, full multi-scene
+  job peak **603MB**. One shared session + serialized inference
+  across parallel jobs, so 2 jobs on the 1GB Cloady host share the
+  model (estimated total <800MB; live-measure after deploy).
+  Cost: ~2x MI-GAN time per AI run (local throttled: LaMa
+  ~17-23s/run vs MI-GAN ~9-12s/run; ratios matter, not absolute).
+  First start downloads 208MB (disk 5GB on Cloady OK).
+- **Box safety margin**: effective box expanded ~10% (6-20px)
+  beyond the drawn box; static mask dilated 9px past the analysed
+  region; contour interiors filled (semi-transparent logo ghost).
+  Only this small margin outside the drawn box can change.
+- **Wider AI context**: crop margin 64-150px (was fixed 56).
+- **Scene-cut detection** on the full frame (mean diff >20;
+  measured cuts 39-98 vs motion <=13): legacy forces an AI
+  keyframe at a cut, plate reuse recomputes; no cross-scene warp.
+- **Warp quality gate**: warped fill whose context-ring median
+  diff >16 is replaced by an AI keyframe. Legacy keyframe
+  interval 5 -> 8 (warp ring diff measured ~1-2 on pans).
+- **Colour matching**: fill brightness nudged toward the ring
+  around the mask (clamped +-14) so no patch edge shows.
+
+Proof (local, CPU-throttled): multi-scene 4.5s/108 frames after =
+logo gone in all 3 scenes incl. just after cuts, no text ghost,
+108/108 frames, 480x854, 24fps, 4.500s, audio MD5 identical,
+outside-expanded-box mean diff 0.7-1.5/255 (re-encode noise),
+15 AI runs, peak RSS 603MB, 335s throttled local (before: 22
+MI-GAN runs, 273s contended). Proof: `proof/multiscene-after.mp4`,
+`proof/multiscene-after-strips.png`,
+`proof/multiscene-before-after.png`. Realistic hand test: analysis
+still plate-reuse (moving_bg=False, mask found), LaMa plates
+computed (2 runs); full-video regression run was cut short for
+cheena's wrap-up — re-run before/after deploy and view 1.9s/2.8s
+frames. Honest limits: fill on very busy texture is still
+smoother than the surroundings (no text/artifact, but a soft
+area can show); moving-background videos remain the slow path
+(LaMa keyframes); an object crossing a full-box mask in legacy
+mode can soften inside the box. MAT/ZITS not adopted: no
+maintained small ONNX export found that beats LaMa within 1GB;
+quantized LaMa (37MB int4/int8) constant-folds to fp32 at load,
+so RAM saving is download-only.

@@ -74,9 +74,13 @@ PRESET = os.environ.get("X264_PRESET", "veryfast")
 MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "4"))
 JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "1800"))  # result kept 30 min
-# AI inpainting: "auto" = MI-GAN ONNX if it loads, else OpenCV fallback.
+# AI inpainting: "auto" = LaMa ONNX (stronger, cleaner fill) if it
+# loads, else MI-GAN, else OpenCV. Force with lama|migan|opencv.
 INPAINT_ENGINE = os.environ.get("INPAINT_ENGINE", "auto").lower()
-AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "5")))
+# Legacy (moving-background) AI keyframe interval. 8 with LaMa:
+# flow-warp ring diff stays ~1-2 on panning scenes (measured), and
+# scene cuts / warp failure force an immediate keyframe anyway.
+AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "8")))
 # MI-GAN resizes internally to 512, so a bigger input mostly costs
 # RAM/time, not quality. 384 keeps texture detail on the fill.
 AI_MAX_DIM = max(128, int(os.environ.get("AI_MAX_DIM", "384")))
@@ -89,6 +93,18 @@ MODEL_URL = os.environ.get(
     "migan_pipeline_v2.onnx")
 MODEL_SHA256 = ("6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8"
                 "a48c40b")  # MI-GAN pipeline v2, 28,079,181 bytes, MIT
+# LaMa (big-lama, Apache-2.0) ONNX export by Carve-Photos: fixed
+# 512x512 input, 208MB. Stronger/cleaner fill than MI-GAN on busy
+# backgrounds (measured, see README quality v4). With mallopt +
+# arena off its inference peak is ~570MB process RSS, so ONE shared
+# session + serialized inference fits the 1GB host even with
+# 2 parallel jobs; per-job sessions would not.
+LAMA_MODEL_URL = os.environ.get(
+    "LAMA_MODEL_URL",
+    "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx")
+LAMA_MODEL_SHA256 = ("1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c"
+                     "7a4eb68d6")  # lama_fp32.onnx, 208,044,816 bytes
+LAMA_MODEL_BYTES = 208044816
 PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
 
 _jobs = {}
@@ -182,20 +198,26 @@ def inpaint_crop_opencv(crop, mask):
     return cv2.addWeighted(tex, 0.35, smooth, 0.65, 0)
 
 
-# ------------------------------------------------------- MI-GAN AI engine
-# MI-GAN (Picsart AI Research, MIT): a mobile inpainting GAN. The ONNX
-# pipeline takes a uint8 RGB image + mask (255=keep, 0=fill) at any
-# size and reconstructs texture/structure inside the mask — wood
-# grain, edges, even an arm continuing behind the logo — instead of
-# the smooth blur OpenCV produces. 28MB model, downloaded once into a
-# cache dir (never committed to git), SHA-256 verified.
+# ---------------------------------------------------------- AI engines
+# LaMa (big-lama, Apache-2.0) is the primary engine since quality v4:
+# MI-GAN left a smudged "ajeeb nishan" on busy/moving backgrounds in
+# cheena's real video; LaMa's Fourier-convolution fill reconstructs
+# structure/texture far more cleanly. Fixed 512x512 input: the crop
+# is reflect-padded to square, resized, filled, resized back.
+# MI-GAN (Picsart, MIT, 28MB) remains the fallback if LaMa cannot
+# download/load; OpenCV Telea/NS+Laplace is the last resort.
+# ONE shared session for all jobs + serialized inference: LaMa peak
+# ~570MB process RSS (mallopt + arena off, measured), so 2 parallel
+# jobs on the 1GB host share the model instead of doubling it.
 _ai_session = None
-_ai_failed = False
+_ai_engine = None        # "lama" | "migan"
+_ai_failed = set()       # engines that failed to load
 _ai_lock = threading.Lock()
-ENGINE_USED = "opencv-inpaint"  # updated once the AI model loads
+_ai_infer_lock = threading.Lock()
+ENGINE_USED = "opencv-inpaint"  # updated once an AI model loads
 
 
-def _model_path():
+def _model_dir():
     for base in (os.environ.get("MODEL_DIR"),
                  os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "models"),
@@ -208,111 +230,186 @@ def _model_path():
             with open(probe_file, "wb") as fh:
                 fh.write(b"ok")
             os.remove(probe_file)
-            return os.path.join(base, "migan_pipeline_v2.onnx")
+            return base
         except OSError:
             continue
-    return "/tmp/migan_pipeline_v2.onnx"
+    return "/tmp"
 
 
-def _download_model(path):
+def _download_model(path, url, sha256):
     import urllib.request
     tmp = path + ".part"
-    req = urllib.request.Request(MODEL_URL,
+    req = urllib.request.Request(url,
                                  headers={"User-Agent": "s-logo-remover"})
-    with urllib.request.urlopen(req, timeout=120) as resp, \
+    with urllib.request.urlopen(req, timeout=180) as resp, \
             open(tmp, "wb") as fh:
         shutil.copyfileobj(resp, fh, 1024 * 256)
     digest = hashlib.sha256()
     with open(tmp, "rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 256), b""):
             digest.update(chunk)
-    if digest.hexdigest() != MODEL_SHA256:
+    if digest.hexdigest() != sha256:
         os.remove(tmp)
         raise ValueError("model checksum mismatch")
     os.replace(tmp, path)
 
 
+def _load_session(engine):
+    import onnxruntime as ort
+    if engine == "lama":
+        path = os.path.join(_model_dir(), "lama_fp32.onnx")
+        if not (os.path.exists(path)
+                and os.path.getsize(path) == LAMA_MODEL_BYTES):
+            _download_model(path, LAMA_MODEL_URL, LAMA_MODEL_SHA256)
+    else:
+        path = os.path.join(_model_dir(), "migan_pipeline_v2.onnx")
+        if not (os.path.exists(path)
+                and os.path.getsize(path) == 28079181):
+            _download_model(path, MODEL_URL, MODEL_SHA256)
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1  # same speed, less RAM
+    opts.inter_op_num_threads = 1
+    # Without this the ONNX arena grows run after run
+    # (measured 515MB -> 923MB peak on MI-GAN; LaMa 962MB -> 570MB
+    # with arena off + mallopt mmap threshold).
+    opts.enable_mem_pattern = False
+    opts.enable_cpu_mem_arena = False
+    opts.graph_optimization_level = \
+        ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return ort.InferenceSession(path, opts,
+                                providers=["CPUExecutionProvider"])
+
+
 def _get_ai_session():
-    """Lazy-load MI-GAN once. Returns None (→ OpenCV fallback) on any
-    failure; never raises into a user job."""
-    global _ai_session, _ai_failed, ENGINE_USED
+    """Lazy-load the strongest available AI once, shared by all
+    jobs. Returns (engine, session) or (None, None) -> OpenCV."""
+    global _ai_session, _ai_engine, ENGINE_USED
     if INPAINT_ENGINE == "opencv":
-        return None
+        return None, None
     if _ai_session is not None:
-        return _ai_session
-    if _ai_failed:
-        return None
+        return _ai_engine, _ai_session
+    order = ["lama", "migan"] if INPAINT_ENGINE == "auto" \
+        else [INPAINT_ENGINE]
     with _ai_lock:
         if _ai_session is not None:
-            return _ai_session
-        if _ai_failed:
-            return None
-        try:
-            import onnxruntime as ort
-            path = _model_path()
-            if not (os.path.exists(path)
-                    and os.path.getsize(path) == 28079181):
-                _download_model(path)
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 1  # same speed, ~30MB less RAM
-            opts.inter_op_num_threads = 1
-            # Without this the ONNX arena grows run after run
-            # (measured 515MB -> 923MB peak).
-            opts.enable_mem_pattern = False
-            # Measured: CPU arena off + mallopt mmap threshold takes
-            # AI-inference peak from ~517MB to ~396MB (302px crop).
-            opts.enable_cpu_mem_arena = False
-            opts.graph_optimization_level = \
-                ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            _ai_session = ort.InferenceSession(
-                path, opts, providers=["CPUExecutionProvider"])
-            ENGINE_USED = "migan-ai"
-        except Exception:
-            _ai_failed = True
-            _ai_session = None
-    return _ai_session
+            return _ai_engine, _ai_session
+        for engine in order:
+            if engine in _ai_failed:
+                continue
+            try:
+                _ai_session = _load_session(engine)
+                _ai_engine = engine
+                ENGINE_USED = engine + "-ai"
+                return _ai_engine, _ai_session
+            except Exception:
+                _ai_failed.add(engine)
+                _ai_session = None
+                _ai_engine = None
+    return None, None
 
 
 def _unload_ai_session():
-    """Free the ONNX session between video passes. Measured: python
-    RSS drops ~400MB -> ~115MB after unload + malloc_trim, so the
-    encode pass (decoder + encoder children) fits easily. The model
-    file stays cached on disk; next job reloads it in <1s."""
-    global _ai_session
-    with _ai_lock:
-        _ai_session = None
+    """Free the ONNX session between video passes so the encode
+    pass (decoder + encoder children) fits easily. Waits for any
+    in-flight inference (parallel job) instead of racing it; the
+    model file stays cached on disk."""
+    global _ai_session, _ai_engine
+    with _ai_infer_lock:
+        with _ai_lock:
+            _ai_session = None
+            _ai_engine = None
     _malloc_trim()
 
 
+def _colour_match(crop, filled, mask):
+    """Nudge the fill's brightness/colour toward the ring around
+    the mask so no visible patch edge remains. Conservative clamps;
+    texture inside the fill is untouched."""
+    try:
+        ring = cv2.dilate(mask, np.ones((17, 17), np.uint8)) > 0
+        ring &= mask == 0
+        band = (mask > 0) & (cv2.erode(mask, np.ones((17, 17), np.uint8)) == 0)
+        if ring.sum() < 80 or band.sum() < 80:
+            return filled
+        out = filled.astype(np.float32)
+        for c in range(3):
+            target = float(crop[:, :, c][ring].mean())
+            got = float(filled[:, :, c][band].mean())
+            offset = float(np.clip(target - got, -14, 14))
+            if abs(offset) > 2:
+                out[:, :, c][mask > 0] += offset
+        filled = np.clip(out, 0, 255).astype(np.uint8)
+        filled[mask == 0] = crop[mask == 0]
+        return filled
+    except Exception:
+        return filled
+
+
+def _inpaint_lama(session, crop, mask):
+    """LaMa fill: reflect-pad crop to square (logo at a frame edge
+    still gets context on every side), resize to fixed 512, fill,
+    resize back. Only mask pixels change."""
+    h, w = crop.shape[:2]
+    side = max(h, w)
+    pad_r, pad_b = side - w, side - h
+    sq = cv2.copyMakeBorder(crop, 0, pad_b, 0, pad_r,
+                            cv2.BORDER_REFLECT)
+    sq_mask = cv2.copyMakeBorder(mask, 0, pad_b, 0, pad_r,
+                                 cv2.BORDER_CONSTANT, value=0)
+    img = cv2.resize(sq, (512, 512), interpolation=cv2.INTER_AREA)
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    mk = cv2.resize(sq_mask, (512, 512),
+                    interpolation=cv2.INTER_NEAREST)
+    mk = (mk > 0).astype(np.float32)
+    out = session.run(None, {
+        "image": np.ascontiguousarray(img.transpose(2, 0, 1)[None]),
+        "mask": mk[None, None]})[0][0]
+    filled = cv2.cvtColor(
+        np.clip(out.transpose(1, 2, 0), 0, 255).astype(np.uint8),
+        cv2.COLOR_RGB2BGR)
+    filled = cv2.resize(filled, (side, side),
+                        interpolation=cv2.INTER_CUBIC)[:h, :w]
+    filled[mask == 0] = crop[mask == 0]
+    return filled
+
+
+def _inpaint_migan(session, crop, mask):
+    h, w = crop.shape[:2]
+    scale = 1.0
+    work, wmask = crop, mask
+    if max(h, w) > AI_MAX_DIM:  # cap AI input for RAM/speed
+        scale = AI_MAX_DIM / max(h, w)
+        work = cv2.resize(crop, (int(w * scale), int(h * scale)),
+                          interpolation=cv2.INTER_AREA)
+        wmask = cv2.resize(mask, (work.shape[1], work.shape[0]),
+                           interpolation=cv2.INTER_NEAREST)
+    img = cv2.cvtColor(work, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
+    img = np.ascontiguousarray(img[None], dtype=np.uint8)
+    mk = np.full((1, 1) + wmask.shape, 255, np.uint8)
+    mk[0, 0][wmask > 0] = 0
+    out = session.run(None, {"image": img, "mask": mk})[0][0]
+    filled = cv2.cvtColor(out.transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+    if scale < 1.0:
+        filled = cv2.resize(filled, (w, h),
+                            interpolation=cv2.INTER_CUBIC)
+    filled[mask == 0] = crop[mask == 0]
+    return filled
+
+
 def inpaint_crop(crop, mask):
-    """Fill mask area with MI-GAN AI (texture reconstruction, no blur
-    patch); OpenCV fallback if the model is unavailable."""
-    session = _get_ai_session()
+    """Fill mask area with the strongest AI available (LaMa, else
+    MI-GAN, else OpenCV). Inference is serialized across parallel
+    jobs so the shared session's RAM is spent once."""
+    engine, session = _get_ai_session()
     if session is None:
         return inpaint_crop_opencv(crop, mask)
     try:
-        h, w = crop.shape[:2]
-        scale = 1.0
-        work, wmask = crop, mask
-        if max(h, w) > AI_MAX_DIM:  # cap AI input for RAM/speed
-            scale = AI_MAX_DIM / max(h, w)
-            work = cv2.resize(crop, (int(w * scale), int(h * scale)),
-                              interpolation=cv2.INTER_AREA)
-            wmask = cv2.resize(mask, (work.shape[1], work.shape[0]),
-                               interpolation=cv2.INTER_NEAREST)
-        img = cv2.cvtColor(work, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
-        img = np.ascontiguousarray(img[None], dtype=np.uint8)
-        mk = np.full((1, 1) + wmask.shape, 255, np.uint8)
-        mk[0, 0][wmask > 0] = 0
-        out = session.run(None, {"image": img, "mask": mk})[0][0]
-        filled = cv2.cvtColor(out.transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
-        if scale < 1.0:
-            filled = cv2.resize(filled, (w, h),
-                                interpolation=cv2.INTER_CUBIC)
-        # AI may only change the mask; outside it stays original crop.
-        keep = mask == 0
-        filled[keep] = crop[keep]
-        return filled
+        with _ai_infer_lock:
+            if engine == "lama":
+                filled = _inpaint_lama(session, crop, mask)
+            else:
+                filled = _inpaint_migan(session, crop, mask)
+        return _colour_match(crop, filled, mask)
     except Exception:
         return inpaint_crop_opencv(crop, mask)
 
@@ -408,8 +505,14 @@ def analyze_samples(path, crop_box, box, samples=24):
         # the logo's edge/outline is fully inside the mask (a faint
         # rectangle outline remained without this in testing).
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
-                                np.ones((7, 7), np.uint8))
-        mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+                                np.ones((9, 9), np.uint8))
+        mask = cv2.dilate(mask, np.ones((9, 9), np.uint8))
+        # Fill contour interiors: a semi-transparent logo's strokes
+        # are static but its interior blends with the moving
+        # background (std high) and was left as a ghost outline.
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(mask, contours, -1, 255, cv2.FILLED)
         mask[~region] = 0
     if mask is None:  # full-box fill; ring is the context margin
         eff_mask = np.zeros(std.shape, np.uint8)
@@ -513,6 +616,28 @@ def static_logo_mask(path, crop_box, box, samples=24):
     return a["mask"] if a else None
 
 
+def _expand_box(box, W, H):
+    """Safety margin around the user's box. A tight box leaves logo
+    edge pixels in the context ring, and the AI then reconstructs
+    text-like smudge inside the mask (cheena's ajeeb nishan).
+    Expanding by ~10% (6-20px) covers the logo edge; only this
+    small margin outside the drawn box can change."""
+    x0, y0, x1, y1 = box
+    pad = int(min(20, max(6, round(0.10 * max(x1 - x0, y1 - y0)))))
+    return (max(0, x0 - pad), max(0, y0 - pad),
+            min(W, x1 + pad), min(H, y1 + pad))
+
+
+def _crop_box_for(box, W, H):
+    """Context crop around the (expanded) box. Wider context than
+    the old fixed 56px: LaMa fills far more cleanly when it can see
+    enough surrounding structure, especially for edge logos."""
+    x0, y0, x1, y1 = box
+    m = int(min(150, max(64, round(0.6 * max(x1 - x0, y1 - y0)))))
+    return (max(0, x0 - m), max(0, y0 - m),
+            min(W, x1 + m), min(H, y1 + m))
+
+
 class BoxCleaner:
     """Cleans one fixed box across frames. Only mask pixels change.
 
@@ -526,12 +651,15 @@ class BoxCleaner:
     keyframes (every AI_KEYFRAME_EVERY frames), optical-flow warp
     in between."""
 
-    def __init__(self, W, H, box, mask_override=None, analysis=None):
+    def __init__(self, W, H, box, mask_override=None, analysis=None,
+                 crop_box=None, pre_expanded=False):
         self.W, self.H = W, H
+        if not pre_expanded:
+            box = _expand_box(box, W, H)
         self.x0, self.y0, self.x1, self.y1 = box
-        m = 56  # context margin around the box for the inpaint engine
-        self.cx0, self.cy0 = max(0, self.x0 - m), max(0, self.y0 - m)
-        self.cx1, self.cy1 = min(W, self.x1 + m), min(H, self.y1 + m)
+        if crop_box is None:
+            crop_box = _crop_box_for(box, W, H)
+        self.cx0, self.cy0, self.cx1, self.cy1 = crop_box
         cw, ch = self.cx1 - self.cx0, self.cy1 - self.cy0
         self.cw, self.ch = cw, ch
         # With a static-logo mask, the AI fills ONLY the never-changing
@@ -540,7 +668,10 @@ class BoxCleaner:
         # compositing only the static part tested WORSE: the warped
         # full-box fill ghosted skin/tiles where the hand had moved.)
         if mask_override is not None and mask_override.shape == (ch, cw):
-            mask = mask_override
+            # Grow a few px past the analysed region so a faint logo
+            # outline at the box edge is inside the fill, not in the
+            # AI's context ring.
+            mask = cv2.dilate(mask_override, np.ones((9, 9), np.uint8))
         else:
             mask = np.zeros((ch, cw), np.uint8)
             mask[self.y0 - self.cy0:self.y1 - self.cy0,
@@ -564,6 +695,8 @@ class BoxCleaner:
         self.alpha3 = self.alpha[:, :, None]
         self.prev_clean = None
         self.prev_gray = None
+        self._prev_frame_small = None
+        self._scene_cut = False
         self.frame_no = 0
         self.ai_runs = 0
         self.recomputes = 0
@@ -733,6 +866,8 @@ class BoxCleaner:
         background changed (static ring pixels differ from the
         reference), or the object changed shape/entered so the
         extracted segment no longer represents it."""
+        if self._scene_cut:
+            return True
         d = np.abs(crop_s - self._ref_crop_s).max(axis=2)
         if self._static_ring_s.sum() >= 100:
             ring_d = d[self._static_ring_s]
@@ -842,6 +977,17 @@ class BoxCleaner:
     def _clean_legacy(self, crop):
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         warped = None
+        # Scene cut: never warp the previous scene's fill into the
+        # new scene (that was a visible smudge for up to 4 frames).
+        scene_cut = False
+        if self.prev_gray is not None:
+            d = np.abs(gray.astype(np.int16)
+                       - self.prev_gray.astype(np.int16))
+            scene_cut = self._scene_cut or (float(d.mean()) > 34 and
+                                            float((d > 40).mean()) > 0.55)
+        if scene_cut:
+            self.prev_clean = None
+            self.prev_gray = None
         if self.prev_clean is not None:
             try:
                 flow = cv2.calcOpticalFlowFarneback(
@@ -860,6 +1006,16 @@ class BoxCleaner:
                 warped = None
         keyframe = (warped is None
                     or self.frame_no % AI_KEYFRAME_EVERY == 0)
+        if warped is not None and not keyframe:
+            # Warp quality gate: if the warped fill no longer matches
+            # the current context ring, it will smear inside the
+            # mask too — spend an AI run instead of showing nishan.
+            ring = self.mask == 0
+            if ring.sum() > 200:
+                rd = np.abs(warped.astype(np.int16)
+                            - crop.astype(np.int16)).max(axis=2)
+                if float(np.median(rd[ring])) > 16:
+                    keyframe = True
         if keyframe:
             filled = inpaint_crop(crop, self.mask)
             self.ai_runs += 1
@@ -875,6 +1031,19 @@ class BoxCleaner:
 
     def clean_crop(self, frame):
         """Return the blended crop only (no full-frame copy)."""
+        # Full-frame scene-cut detection (crop-only diff misses cuts
+        # where the bottom of frame looks similar). Measured: cuts
+        # mean-diff 39-98, normal motion <=13.
+        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                           (120, max(1, int(120 * frame.shape[0]
+                                            / frame.shape[1]))))
+        self._scene_cut = False
+        if self._prev_frame_small is not None and \
+                self._prev_frame_small.shape == small.shape:
+            d = np.abs(small.astype(np.int16)
+                       - self._prev_frame_small.astype(np.int16))
+            self._scene_cut = float(d.mean()) > 20
+        self._prev_frame_small = small
         crop = frame[self.cy0:self.cy1, self.cx0:self.cx1]
         if self.mode == "reuse":
             out = self._clean_reuse(crop)
@@ -1112,9 +1281,8 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
     W, H, fps = info["w"], info["h"], info["fps"]
     total = max(1, int(info["duration"] * fps)) if info["duration"] else 0
     frame_bytes = W * H * 3
-    m = 56
-    crop_box = (max(0, box[0] - m), max(0, box[1] - m),
-                min(W, box[2] + m), min(H, box[3] + m))
+    box = _expand_box(box, W, H)
+    crop_box = _crop_box_for(box, W, H)
     if progress_cb:
         progress_cb(3)
     try:
@@ -1123,7 +1291,8 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
         analysis = None
     mask = analysis["mask"] if analysis else None
     cleaner = BoxCleaner(W, H, box, mask_override=mask,
-                         analysis=analysis)
+                         analysis=analysis, crop_box=crop_box,
+                         pre_expanded=True)
     if progress_cb:
         progress_cb(8)
     sx0, sy0, sx1, sy1 = cleaner.sx0, cleaner.sy0, cleaner.sx1, cleaner.sy1
