@@ -288,7 +288,7 @@ ov.addEventListener("pointermove",e=>{
 });
 ov.addEventListener("pointerup",()=>{
   if(!drawing) return; drawing=false;
-  if(!box||box.w<0.02||box.h<0.015){
+  if(!box||box.w<0.012||box.h<0.01){
     box=null; drawBoxDiv();
     hint("Box bohat chhota hai — logo ke gird bara box banao");
     return;
@@ -357,7 +357,7 @@ $("removeBtn").onclick=async()=>{
     const d=await r.json().catch(()=>null);
     if(!r.ok||!d||!d.job_id)
       throw new Error((d&&d.error)||"Server se jawab nahi aaya — dobara try karo.");
-    pollJob(d.job_id, Date.now());
+    localStorage.setItem("slr_job", d.job_id); pollJob(d.job_id, Date.now());
   }catch(err){
     setBusy(false); $("prog").style.display="none";
     showErr(err.message==="Failed to fetch"
@@ -366,46 +366,63 @@ $("removeBtn").onclick=async()=>{
     hint("Kuch masla ho gaya — dobara try karo");
   }
 };
-function pollJob(id, started){
+function fmtElapsed(s){
+  s=Math.max(0,Math.floor(s||0));
+  const h=Math.floor(s/3600), m=Math.floor(s%3600/60), ss=s%60;
+  return (h?h+":"+String(m).padStart(2,"0"):m)+":"+String(ss).padStart(2,"0");
+}
+function pollJob(id, started, fails){
+  fails=fails||0;
   clearTimeout(pollTimer);
+  // No timeout cutoff ever: long videos keep polling until the
+  // server says done/error. Transient failures (network drop,
+  // 5xx, non-JSON during a restart) retry with backoff instead
+  // of killing the job UI — the job keeps running server-side.
+  const delay=fails?Math.min(30000,2000*Math.pow(2,fails-1)):2000;
   pollTimer=setTimeout(async()=>{
-    if(Date.now()-started>20*60*1000){
-      setBusy(false); $("prog").style.display="none";
-      showErr("Bohat time lag gaya — server slow hai. Chhoti video try karo ya thori dair baad dobara karo.");
-      hint("Time khatam ho gaya — dobara try karo");
-      return;
-    }
     try{
       const r=await fetch(API_BASE+"/jobs/"+id);
       const d=await r.json().catch(()=>null);
-      if(!r.ok||!d) throw new Error((d&&d.error)||"Server se jawab nahi aaya.");
-      if(d.status==="queued") setProgress(3,"Line mein hai — server busy hai, thora intezar karo...");
+      if(!r.ok||!d){
+        const e=new Error((d&&d.error)||"Server se jawab nahi aaya.");
+        e.transient = r.status>=500 || r.status===404 || !d;
+        throw e;
+      }
+      const el=fmtElapsed(d.elapsed_s);
+      if(d.status==="queued")
+        setProgress(3,"Line mein hai — server busy hai, thora intezar karo... ("+el+" ho gaye, page khula rakho)");
       else if(d.status==="running")
         setProgress(Math.max(4,d.progress||4),
-          (d.progress||0)<8 ? "AI logo dhoond / tayyari kar raha hai..."
-                            : "AI logo saaf kar raha hai...");
-      else if(d.status==="error") throw new Error(d.error||"Kuch masla ho gaya — dobara try karo.");
-      else if(d.status==="done"){ setProgress(100,"Ho gaya!"); await fetchResult(id); return; }
-      pollJob(id, started);
-    }catch(err){
-      // network ki chhoti rukawat par foran haar nahi maante
-      if(err.message==="Failed to fetch" && Date.now()-started<3*60*1000){
-        setProgress(parseInt($("progPct").textContent)||5,"Rabta dobara jod raha hai...");
-        pollJob(id, started); return;
+          ((d.progress||0)<8 ? "AI logo dhoond / tayyari kar raha hai..."
+                            : "AI logo saaf kar raha hai...")
+          + " ("+el+" ho gaye, lambi video mein time lagta hai, page khula rakho)");
+      else if(d.status==="error"){
+        const e=new Error(d.error||"Kuch masla ho gaya — dobara try karo.");
+        e.terminal=true; throw e;
       }
+      else if(d.status==="done"){ localStorage.removeItem("slr_job"); setProgress(100,"Ho gaya!"); await fetchResult(id); return; }
+      pollJob(id, started, 0);
+    }catch(err){
+      if(!err.terminal && (err.transient || err.message==="Failed to fetch")){
+        setProgress(parseInt($("progPct").textContent)||5,
+          "Rabta dobara jod raha hai... kaam server par chal raha hai, page khula rakho");
+        pollJob(id, started, fails+1); return;
+      }
+      localStorage.removeItem("slr_job");
       setBusy(false); $("prog").style.display="none";
-      showErr(err.message==="Failed to fetch"
-        ? "Server se rabta toot gaya — internet check karke dobara try karo."
-        : err.message);
+      showErr(err.message);
       hint("Kuch masla ho gaya — dobara try karo");
     }
-  }, 1500);
+  }, delay);
 }
-async function fetchResult(id){
+async function fetchResult(id, attempt){
+  attempt=attempt||0;
   try{
     const r=await fetch(API_BASE+"/jobs/"+id+"/file");
     if(!r.ok){ const d=await r.json().catch(()=>null);
-      throw new Error((d&&d.error)||"Saaf file nahi mili — dobara try karo."); }
+      const e=new Error((d&&d.error)||"Saaf file nahi mili — dobara try karo.");
+      e.transient = r.status>=500 || r.status===404;
+      throw e; }
     const blob=await r.blob();
     if(resultURL) URL.revokeObjectURL(resultURL);
     resultURL=URL.createObjectURL(blob);
@@ -414,10 +431,21 @@ async function fetchResult(id){
     hint("🎉 Ho gaya bhai! Logo gayab, quality waisi ki waisi");
     $("result").scrollIntoView({behavior:"smooth",block:"start"});
   }catch(err){
+    // Result download hiccup: retry with backoff, job is done
+    // server-side and the file is kept — never lose it to one
+    // failed fetch.
+    if(attempt<8 && (err.transient || err.message==="Failed to fetch")){
+      setProgress(100,"File la raha hai... rabta dobara jod raha hai");
+      setTimeout(()=>fetchResult(id, attempt+1),
+                 Math.min(30000,2000*Math.pow(2,attempt)));
+      return;
+    }
     $("prog").style.display="none";
-    showErr(err.message);
+    showErr(err.message==="Failed to fetch"
+      ? "Server se rabta toot gaya — page dobara kholo, file server par mehfooz hai."
+      : err.message);
     hint("Kuch masla ho gaya — dobara try karo");
-  }finally{ setBusy(false); }
+  }finally{ if(attempt>=8 || !$("prog").style.display) setBusy(false); }
 }
 function showResult(after){
   $("result").style.display="block";
@@ -433,6 +461,10 @@ function showResult(after){
 }
 $("baBefore").onclick=()=>showResult(false);
 $("baAfter").onclick=()=>showResult(true);
+// Resume an unfinished job after page reload / browser reopen.
+try{ const saved=localStorage.getItem("slr_job");
+  if(saved){ setBusy(true); setProgress(3,"Pichla kaam dobara jod raha hai...");
+    pollJob(saved, Date.now()); } }catch(e){}
 </script>
 </body>
 </html>

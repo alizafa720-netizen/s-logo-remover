@@ -65,8 +65,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
-MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "200"))
-MAX_DURATION_S = float(os.environ.get("MAX_DURATION_S", "180"))
+MAX_UPLOAD_MB = max(2048, int(os.environ.get("MAX_UPLOAD_MB", "2048")))
+MAX_DURATION_S = float(os.environ.get("MAX_DURATION_S", "0"))
+if 0 < MAX_DURATION_S < 3600:
+    MAX_DURATION_S = 0  # hour-long videos must finish: no cutoff
 CRF = os.environ.get("X264_CRF", "15")
 PRESET = os.environ.get("X264_PRESET", "superfast")
 # Job system (free hosts kill long HTTP requests, so work runs in a
@@ -75,7 +77,8 @@ PRESET = os.environ.get("X264_PRESET", "superfast")
 # user gets a friendly "server busy" message instead of a hang.
 MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "4"))
-JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "1800"))  # result kept 30 min
+JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "86400"))  # result kept 24h
+JOB_ROOT = os.environ.get("JOB_ROOT", "/tmp/slr-jobs")
 # AI inpainting: "auto" = HYBRID (v5, after LaMa-everywhere took
 # ~30min projected for a 5s video on Cloady 0.5vCPU: one LaMa run
 # there costs ~40s, MI-GAN ~8s). LaMa (cleanest fill) only where it
@@ -100,6 +103,12 @@ AI_KEEP_LOADED = os.environ.get("AI_KEEP_LOADED", "1") != "0"
 # flow-warp ring diff stays ~1-2 on panning scenes (measured), and
 # scene cuts / warp failure force an immediate keyframe anyway.
 AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "8")))
+# Long videos: cap total legacy AI runs (~8s each live) so a 26s
+# moving-bg video finishes inside the frontend wait instead of
+# timing out at 20min. Warp-quality gate still forces an AI run
+# whenever the warped fill stops matching the context ring, and
+# scene cuts always keyframe — quality guard unchanged.
+AI_MAX_RUNS = max(8, int(os.environ.get("AI_MAX_RUNS", "18")))
 # MI-GAN resizes internally to 512, so a bigger input mostly costs
 # RAM/time, not quality. 384 keeps texture detail on the fill.
 AI_MAX_DIM = max(128, int(os.environ.get("AI_MAX_DIM", "384")))
@@ -576,34 +585,71 @@ def analyze_samples(path, crop_box, box, samples=24):
     ring_small = cv2.resize(ring.astype(np.uint8),
                             (median_small.shape[1], median_small.shape[0]),
                             interpolation=cv2.INTER_NEAREST) > 0
-    pair_median, pair_changed = [], []
-    for i in range(1, len(small)):
-        d = np.abs(small[i].astype(np.int16)
-                   - small[i - 1].astype(np.int16)).max(axis=2)
+    # Background-motion check on ADJACENT frame pairs (3 frames
+    # apart), not distant samples: on a long video distant samples
+    # are seconds apart, so a moving hand/object covers most of
+    # the ring and a static background was misread as moving_bg,
+    # forcing the slow legacy path for the whole job (measured:
+    # 60s static-bg test -> legacy, 18 AI runs). Adjacent pairs
+    # separate camera pan (whole ring shifts) from object motion.
+    pair_median, pair_changed, pair_q30, shifts = [], [], [], []
+    # Short videos: distant samples are <1s apart, already
+    # adjacent enough — skip the extra seeks (they cost ~10s
+    # local throttled). Long videos get 4 adjacent pairs.
+    pair_positions = range(4) if total > 900 else range(0)
+    for k in pair_positions:
+        idx = int(total * (k + 0.5) / 4)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok1, f1 = cap.read()
+        for _ in range(2):
+            cap.grab()
+        ok2, f2 = cap.read()
+        if not (ok1 and ok2):
+            continue
+        c1 = f1[cy0:cy1, cx0:cx1]
+        c2 = f2[cy0:cy1, cx0:cx1]
+        if factor > 1:
+            c1 = cv2.resize(c1, (cw // factor, ch // factor),
+                            interpolation=cv2.INTER_AREA)
+            c2 = cv2.resize(c2, (cw // factor, ch // factor),
+                            interpolation=cv2.INTER_AREA)
+        if c1.shape[:2] != ring_small.shape:
+            continue
+        d = np.abs(c2.astype(np.int16)
+                   - c1.astype(np.int16)).max(axis=2)
         if ring_small.sum() > 50:
             pair_median.append(float(np.median(d[ring_small])))
+            pair_q30.append(float(np.quantile(d[ring_small], 0.3)))
             pair_changed.append(float((d[ring_small] > 25).mean()))
+        g1 = cv2.cvtColor(cv2.resize(f1, None, fx=0.25, fy=0.25,
+                          interpolation=cv2.INTER_AREA),
+                          cv2.COLOR_BGR2GRAY)
+        g2 = cv2.cvtColor(cv2.resize(f2, None, fx=0.25, fy=0.25,
+                          interpolation=cv2.INTER_AREA),
+                          cv2.COLOR_BGR2GRAY)
+        try:
+            win = cv2.createHanningWindow(g1.shape[::-1], cv2.CV_32F)
+            (sx, sy), resp = cv2.phaseCorrelate(
+                g1.astype(np.float32), g2.astype(np.float32), win)
+            if resp > 0.25:
+                shifts.append((abs(sx) + abs(sy)) * 4)
+        except cv2.error:
+            pass
+    if not pair_median:
+        # short video: distant-sample pairs (already stored small)
+        for i in range(1, len(small)):
+            d = np.abs(small[i].astype(np.int16)
+                       - small[i - 1].astype(np.int16)).max(axis=2)
+            if ring_small.sum() > 50:
+                pair_median.append(float(np.median(d[ring_small])))
+                pair_changed.append(float((d[ring_small] > 25).mean()))
     moving_bg = False
     if len(pair_median) >= 4:
         moving_bg = (float(np.median(pair_median)) > 9 or
                      float(np.mean([c > 0.35 for c in pair_changed])) >= 0.5)
-    # Camera-motion check: phase correlation between sampled full
-    # frames. Diff stats cannot separate a panning background from
-    # a moving arm (measured); a consistent global shift can.
-    if not moving_bg and len(grays) >= 6:
-        shifts = []
-        win = cv2.createHanningWindow(grays[0].shape[::-1], cv2.CV_32F)
-        for i in range(1, len(grays)):
-            try:
-                (sx, sy), resp = cv2.phaseCorrelate(
-                    grays[i - 1].astype(np.float32),
-                    grays[i].astype(np.float32), win)
-            except cv2.error:
-                continue
-            if resp > 0.25:
-                shifts.append((abs(sx) + abs(sy)) * 4)  # full-res px
-        if len(shifts) >= 4 and float(np.median(shifts)) > 6:
-            moving_bg = True
+    # Consistent global shift over 3 frames = camera pan.
+    if len(shifts) >= 4 and float(np.median(shifts)) > 6:
+        moving_bg = True
     # Reference sample: object near its median ring position with
     # near-maximal visible area, so the extracted object segment is
     # whole. No object -> middle sample.
@@ -652,6 +698,8 @@ def analyze_samples(path, crop_box, box, samples=24):
             "std": std,
             "ring": ring, "moving_bg": moving_bg,
             "ref_crop": ref_crop, "ref_index": ref_index,
+            "pair_median": pair_median, "pair_q30": pair_q30,
+            "pair_changed": pair_changed,
             "samples": count}
 
 
@@ -697,11 +745,13 @@ class BoxCleaner:
     in between."""
 
     def __init__(self, W, H, box, mask_override=None, analysis=None,
-                 crop_box=None, pre_expanded=False, engine=None):
+                 crop_box=None, pre_expanded=False, engine=None,
+                 keyframe_every=None):
         self.W, self.H = W, H
         # Hybrid: caller passes the job's engine; default by box
         # size assuming few runs (photo / direct use).
         self.engine = engine or choose_engine(box, W, H, 1)
+        self.keyframe_every = max(1, keyframe_every or AI_KEYFRAME_EVERY)
         if not pre_expanded:
             box = _expand_box(box, W, H)
         self.x0, self.y0, self.x1, self.y1 = box
@@ -988,9 +1038,14 @@ class BoxCleaner:
         strips = self._strip_centres(crop)
         if self._plate_stale(crop_s, obj, strips):
             gap = self.frame_no - self._last_plate_frame
+            # Frequent plate recomputes (scene cuts every few
+            # seconds on a long video) cost 2 AI runs each and
+            # beat the legacy cap — fall back to legacy, whose
+            # total AI runs are capped, instead of recomputing
+            # plates all video long.
             self._short_recomputes = self._short_recomputes + 1 \
-                if gap < 20 else 0
-            if self._short_recomputes >= 2:
+                if gap <= 180 else 0
+            if self._short_recomputes >= 2 or self.recomputes >= 8:
                 # Background/object keeps changing: plate reuse is
                 # the wrong tool. Legacy AI keyframes from here.
                 self.mode = "legacy"
@@ -1091,24 +1146,36 @@ class BoxCleaner:
 
     # ------------------------------------------------ legacy path
     def _clean_legacy(self, crop):
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        warped = None
+        # Work only on the changed sub-rectangle + 48px context:
+        # flow/warp/gate on the whole context crop was the legacy
+        # path's main non-AI cost on long videos.
+        if not hasattr(self, "_lx0"):
+            self._lx0 = max(0, self.sx0 - 48)
+            self._ly0 = max(0, self.sy0 - 48)
+            self._lx1 = min(self.cw, self.sx1 + 48)
+            self._ly1 = min(self.ch, self.sy1 + 48)
+            self._lmask = self.mask[self._ly0:self._ly1,
+                                    self._lx0:self._lx1]
+        lx0, ly0, lx1, ly1 = self._lx0, self._ly0, self._lx1, self._ly1
+        sub = crop[ly0:ly1, lx0:lx1]
+        gray = cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY)
         # Scene cut: never warp the previous scene's fill into the
         # new scene (that was a visible smudge for up to 4 frames).
-        scene_cut = False
-        if self.prev_gray is not None:
+        scene_cut = self._scene_cut
+        if self.prev_gray is not None and not scene_cut:
             d = np.abs(gray.astype(np.int16)
                        - self.prev_gray.astype(np.int16))
-            scene_cut = self._scene_cut or (float(d.mean()) > 34 and
-                                            float((d > 40).mean()) > 0.55)
+            scene_cut = (float(d.mean()) > 34 and
+                         float((d > 40).mean()) > 0.55)
         if scene_cut:
             self.prev_clean = None
             self.prev_gray = None
-        if self.prev_clean is not None:
+        scheduled = self.frame_no % self.keyframe_every == 0
+        warped = None
+        if self.prev_clean is not None and not scheduled:
             try:
-                # Flow at half res, scaled up (v6): Farneback on the
-                # full crop was the legacy path's main non-AI cost;
-                # warp only guides the fill, ring gate catches smear.
+                # Flow at half res, scaled up; warp only guides
+                # the fill, ring gate catches smear.
                 pg = cv2.resize(self.prev_gray, None, fx=0.5, fy=0.5,
                                 interpolation=cv2.INTER_AREA)
                 cg = cv2.resize(gray, None, fx=0.5, fy=0.5,
@@ -1129,32 +1196,32 @@ class BoxCleaner:
                 del flow
             except cv2.error:
                 warped = None
-        keyframe = (warped is None
-                    or self.frame_no % AI_KEYFRAME_EVERY == 0)
+        keyframe = scheduled or warped is None
         if warped is not None and not keyframe:
-            # Warp quality gate: if the warped fill no longer matches
-            # the current context ring, it will smear inside the
-            # mask too — spend an AI run instead of showing nishan.
-            ring = self.mask == 0
+            # Warp quality gate: warped fill must still match the
+            # current context ring or it will smear inside mask.
+            ring = self._lmask == 0
             if ring.sum() > 200:
-                rd = np.abs(warped.astype(np.int16)
-                            - crop.astype(np.int16)).max(axis=2)
-                if float(np.median(rd[ring])) > 16:
+                rd = np.abs(warped[::2, ::2].astype(np.int16)
+                            - sub[::2, ::2].astype(np.int16)).max(axis=2)
+                if float(np.median(rd[ring[::2, ::2]])) > 16:
                     keyframe = True
         if keyframe:
             filled = inpaint_crop(crop, self.mask, self.engine)
             self.ai_runs += 1
+            filled_sub = filled[ly0:ly1, lx0:lx1]
         else:
-            filled = warped
-            keep = self.mask == 0
-            filled[keep] = crop[keep]
-        self.prev_clean = filled.copy()
+            filled_sub = warped
+            keep = self._lmask == 0
+            filled_sub[keep] = sub[keep]
+        self.prev_clean = filled_sub.copy()
         self.prev_gray = gray
         out = crop.copy()
         sx0, sy0, sx1, sy1 = self.sx0, self.sy0, self.sx1, self.sy1
         alpha = self.alpha3[sy0:sy1, sx0:sx1]
+        fsub = filled_sub[sy0 - ly0:sy1 - ly0, sx0 - lx0:sx1 - lx0]
         out[sy0:sy1, sx0:sx1] = (
-            filled[sy0:sy1, sx0:sx1].astype(np.float32) * alpha
+            fsub.astype(np.float32) * alpha
             + crop[sy0:sy1, sx0:sx1].astype(np.float32) * (1 - alpha)
         ).astype(np.uint8)
         return out
@@ -1396,7 +1463,7 @@ def _pass_b_python(path, out, info, tmp_path, crop_box, sub,
     return written
 
 
-def process_video(path, out, info, box, progress_cb=None, stats=None):
+def process_video(path, out, info, box, progress_cb=None, stats=None, checkpoint_dir=None):
     """Clean the box from every frame. Quality lock lives here: original
     pixels outside the box, same resolution/fps/duration, audio copied.
     Returns frame count. Raises ValueError with a Roman Urdu message.
@@ -1408,6 +1475,10 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
     OOM-killed the blitz.cloud container; sequential passes keep
     each phase comfortably under the limit. With plate reuse pass A
     is mostly decode + cheap numpy; the AI runs once or twice."""
+    if info["duration"] > 120:
+        return process_video_chunked(path, out, info, box,
+                                     progress_cb, stats,
+                                     checkpoint_dir)
     W, H, fps = info["w"], info["h"], info["fps"]
     total = max(1, int(info["duration"] * fps)) if info["duration"] else 0
     frame_bytes = W * H * 3
@@ -1425,12 +1496,18 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
     # small box with few runs, else MI-GAN (see choose_engine).
     reuse = bool(REUSE_FILL and analysis is not None
                  and not analysis["moving_bg"])
+    # Cap legacy runs even when starting in reuse: a mid-job
+    # fallback to legacy must not inherit every-8-frames AI.
+    keyframe_every = AI_KEYFRAME_EVERY
+    if total > AI_KEYFRAME_EVERY * AI_MAX_RUNS:
+        keyframe_every = min(240, -(-total // AI_MAX_RUNS))
     est_ai_runs = 2 if reuse else max(
-        1, -(-max(total, 1) // AI_KEYFRAME_EVERY))
+        1, -(-max(total, 1) // keyframe_every))
     engine = choose_engine(box, W, H, est_ai_runs)
     cleaner = BoxCleaner(W, H, box, mask_override=mask,
                          analysis=analysis, crop_box=crop_box,
-                         pre_expanded=True, engine=engine)
+                         pre_expanded=True, engine=engine,
+                         keyframe_every=keyframe_every)
     if progress_cb:
         progress_cb(8)
     sx0, sy0, sx1, sy1 = cleaner.sx0, cleaner.sy0, cleaner.sx1, cleaner.sy1
@@ -1498,6 +1575,7 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
                           "frames": frames,
                           "engine": engine,
                           "est_ai_runs": est_ai_runs,
+                          "keyframe_every": keyframe_every,
                           "box_frac": round(
                               (box[2] - box[0]) * (box[3] - box[1])
                               / max(1, W * H), 4)})
@@ -1524,6 +1602,160 @@ def process_video(path, out, info, box, progress_cb=None, stats=None):
     if progress_cb:
         progress_cb(100)
     return frames
+
+
+CHUNK_S = float(os.environ.get("CHUNK_S", "60"))
+
+
+def _decoder_range(path, start_s, dur_s):
+    return subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-threads", "1",
+         "-ss", f"{start_s:.3f}", "-i", path, "-t", f"{dur_s:.3f}",
+         "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        stdout=subprocess.PIPE)
+
+
+def process_video_chunked(path, out, info, box, progress_cb=None,
+                          stats=None, checkpoint_dir=None):
+    """Long videos (incl. hour-long): 60s chunks, each chunk cleaned
+    + encoded to a segment file and checkpointed on disk, then
+    segments are concat-copied (no re-encode) and original audio
+    muxed back. No duration cutoff. If the server restarts, finished
+    segments are skipped (resume). Raw crops never exceed one chunk,
+    so disk stays bounded however long the video is."""
+    W, H, fps = info["w"], info["h"], info["fps"]
+    duration = info["duration"]
+    total = max(1, int(duration * fps))
+    box = _expand_box(box, W, H)
+    crop_box = _crop_box_for(box, W, H)
+    work = checkpoint_dir or tempfile.mkdtemp(prefix="slr-chunks-")
+    os.makedirs(work, exist_ok=True)
+    try:
+        analysis = analyze_samples(path, crop_box, box)
+    except Exception:
+        analysis = None
+    mask = analysis["mask"] if analysis else None
+    reuse = bool(REUSE_FILL and analysis is not None
+                 and not analysis["moving_bg"])
+    n_chunks = max(1, int(-(-duration // CHUNK_S)))
+    seg_files, frames_done, ai_runs = [], 0, 0
+    for ci in range(n_chunks):
+        start = ci * CHUNK_S
+        dur = min(CHUNK_S, duration - start)
+        seg = os.path.join(work, f"seg{ci:04d}.mp4")
+        meta_p = os.path.join(work, f"seg{ci:04d}.json")
+        if os.path.exists(seg) and os.path.exists(meta_p):
+            try:
+                frames_done += json.load(open(meta_p))["frames"]
+                seg_files.append(seg)
+                if progress_cb:
+                    progress_cb(min(95, int(frames_done * 95 / total)))
+                continue
+            except Exception:
+                pass
+        chunk_frames = max(1, int(dur * fps))
+        keyframe_every = AI_KEYFRAME_EVERY
+        if chunk_frames > AI_KEYFRAME_EVERY * AI_MAX_RUNS:
+            keyframe_every = min(240, -(-chunk_frames // AI_MAX_RUNS))
+        engine = choose_engine(
+            box, W, H, 2 if reuse else max(1, chunk_frames // keyframe_every))
+        cleaner = BoxCleaner(W, H, box, mask_override=mask,
+                             analysis=analysis, crop_box=crop_box,
+                             pre_expanded=True, engine=engine,
+                             keyframe_every=keyframe_every)
+        sx0, sy0, sx1, sy1 = cleaner.sx0, cleaner.sy0, cleaner.sx1, cleaner.sy1
+        crops = os.path.join(work, f"crops{ci:04d}.raw")
+        frames = 0
+        dec = _decoder_range(path, start, dur + 1.0 / fps)
+        try:
+            with open(crops, "wb") as fh:
+                while frames < chunk_frames + 2:
+                    raw = _read_frame(dec, W * H * 3)
+                    if raw is None:
+                        break
+                    frame = np.frombuffer(raw, np.uint8).reshape(H, W, 3)
+                    blended = cleaner.clean_crop(frame)
+                    fh.write(blended[sy0:sy1, sx0:sx1].tobytes())
+                    frames += 1
+                    if progress_cb and frames % 10 == 0:
+                        # clean = first 80% of chunk, encode = rest,
+                        # so progress never stalls through encode
+                        progress_cb(min(95, int(
+                            (frames_done + frames * 0.8) * 95 / total)))
+        finally:
+            dec.stdout.close()
+            dec.wait(timeout=60)
+        ai_runs += cleaner.ai_runs
+        del cleaner
+        if frames == 0:
+            raise ValueError("Video ka hissa parha nahi ja saka.")
+        # Encode this segment: original segment + cleaned sub-rect.
+        tmp_seg = seg + ".part.mp4"
+        cmd = ["ffmpeg", "-v", "error", "-y",
+               "-ss", f"{start:.3f}", "-i", path,
+               "-f", "rawvideo", "-pix_fmt", "bgr24",
+               "-s", f"{sx1-sx0}x{sy1-sy0}", "-r", f"{fps:.6f}",
+               "-i", crops,
+               "-filter_complex",
+               f"[0:v][1:v]overlay={crop_box[0]+sx0}:{crop_box[1]+sy0}"
+               ":eof_action=endall[v]",
+               "-map", "[v]", "-frames:v", str(frames), "-an",
+               "-c:v", "libx264", "-crf", CRF, "-preset", PRESET,
+               "-x264-params",
+               "threads=2:rc-lookahead=0:sync-lookahead=0:ref=1:"
+               "bframes=0:aq-mode=0",
+               "-pix_fmt", "yuv420p", "-r", f"{fps:.6f}", tmp_seg]
+        cmd[1:1] = ["-progress", "pipe:2"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+        err_tail = []
+        for line in proc.stderr:
+            err_tail.append(line)
+            if progress_cb and line.startswith("frame="):
+                try:
+                    enc = int(line.split("=", 1)[1])
+                    progress_cb(min(95, int(
+                        (frames_done + frames * (0.8 + 0.2 * min(
+                            1.0, enc / max(1, frames)))) * 95 / total)))
+                except ValueError:
+                    pass
+        proc.wait(timeout=3600)
+        class R:  # minimal CompletedProcess stand-in
+            returncode = proc.returncode
+            stderr = "".join(err_tail[-20:])
+        r = R()
+        os.remove(crops)
+        if r.returncode != 0 or not os.path.exists(tmp_seg):
+            raise ValueError("Video ban nahi saki. " + r.stderr[-300:])
+        os.replace(tmp_seg, seg)
+        json.dump({"frames": frames}, open(meta_p, "w"))
+        frames_done += frames
+        seg_files.append(seg)
+        if progress_cb:
+            progress_cb(min(95, int(frames_done * 95 / total)))
+    # Concat segments (stream copy) + original audio.
+    list_p = os.path.join(work, "concat.txt")
+    with open(list_p, "w") as fh:
+        for seg in seg_files:
+            fh.write(f"file '{os.path.abspath(seg)}'\n")
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0",
+           "-i", list_p]
+    if info["has_audio"]:
+        cmd += ["-i", path, "-map", "0:v:0", "-map", "1:a:0",
+                "-c", "copy", "-shortest"]
+    else:
+        cmd += ["-map", "0:v:0", "-c", "copy"]
+    cmd += ["-movflags", "+faststart", out]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise ValueError("Video jod nahi saki. " + r.stderr[-300:])
+    if stats is not None:
+        stats.update({"mode": "chunked-reuse" if reuse else "chunked-legacy",
+                      "ai_runs": ai_runs, "chunks": n_chunks,
+                      "frames": frames_done})
+    if progress_cb:
+        progress_cb(100)
+    return frames_done
 
 
 def process_photo(path, out, x, y, w, h, auto):
@@ -1627,7 +1859,7 @@ async def remove_video(file: UploadFile = File(...),
     try:
         path = await save_upload(file, tmp)
         info = probe(path)
-        if info["duration"] > MAX_DURATION_S:
+        if MAX_DURATION_S and info["duration"] > MAX_DURATION_S:
             return err(f"Video bohat lambi hai (max {int(MAX_DURATION_S)} second).")
         box, conf = resolve_box(path, info, x, y, w, h, auto)
         out = os.path.join(tmp, "saaf-video.mp4")
@@ -1654,6 +1886,48 @@ async def remove_video(file: UploadFile = File(...),
 # poll GET /jobs/{id} for progress %, download from /jobs/{id}/file.
 # Results auto-delete after JOB_TTL_S (default 30 min).
 
+def _save_job(job_id):
+    job = _jobs.get(job_id)
+    if not job:
+        return
+    try:
+        data = {k: job.get(k) for k in
+                ("status", "progress", "kind", "tmp", "out", "path",
+                 "x", "y", "w", "h", "auto", "created_at",
+                 "finished_at", "error", "seconds")}
+        with open(os.path.join(job["tmp"], "job.json"), "w") as fh:
+            json.dump(data, fh)
+    except Exception:
+        pass
+
+
+def _resume_jobs():
+    """After a server restart, reload saved jobs; unfinished ones
+    resume (chunked videos skip finished segments)."""
+    try:
+        os.makedirs(JOB_ROOT, exist_ok=True)
+        for name in os.listdir(JOB_ROOT):
+            meta = os.path.join(JOB_ROOT, name, "job.json")
+            if not os.path.exists(meta):
+                continue
+            try:
+                job = json.load(open(meta))
+            except Exception:
+                continue
+            _jobs[name] = job
+            if job["status"] in ("queued", "running") and \
+                    os.path.exists(job.get("path") or ""):
+                job["status"] = "queued"
+                threading.Thread(
+                    target=_run_job,
+                    args=(name, job["kind"], job["path"], job["out"],
+                          job.get("x"), job.get("y"), job.get("w"),
+                          job.get("h"), job.get("auto") or 0),
+                    daemon=True).start()
+    except Exception:
+        pass
+
+
 def _cleanup_jobs():
     now = time.time()
     with _jobs_lock:
@@ -1674,7 +1948,7 @@ def _run_job(job_id, kind, path, out, x, y, w, h, auto):
         try:
             if kind == "video":
                 info = probe(path)
-                if info["duration"] > MAX_DURATION_S:
+                if MAX_DURATION_S and info["duration"] > MAX_DURATION_S:
                     raise ValueError(
                         f"Video bohat lambi hai (max {int(MAX_DURATION_S)} second).")
                 if auto:
@@ -1683,9 +1957,14 @@ def _run_job(job_id, kind, path, out, x, y, w, h, auto):
                 job["box"] = box
                 if conf is not None:
                     job["confidence"] = conf
+                def _prog(p):
+                    p = max(int(p), job.get("progress") or 0)  # monotonic
+                    if p != job.get("progress"):
+                        job["progress"] = p
+                        _save_job(job_id)
                 job["frames"] = process_video(
-                    path, out, info, box,
-                    progress_cb=lambda p: job.__setitem__("progress", p))
+                    path, out, info, box, progress_cb=_prog,
+                    checkpoint_dir=os.path.join(job["tmp"], "chunks"))
             else:
                 job["box"] = process_photo(path, out, x, y, w, h, auto)
                 job["progress"] = 100
@@ -1696,10 +1975,12 @@ def _run_job(job_id, kind, path, out, x, y, w, h, auto):
             job["error"] = str(e) or "Kuch masla ho gaya — dobara try karo."
         finally:
             job["finished_at"] = time.time()
-            try:
-                os.remove(path)  # original deleted as soon as work ends
-            except OSError:
-                pass
+            _save_job(job_id)
+            if job["status"] == "done":
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 async def _start_job(kind, file, x, y, w, h, auto):
@@ -1711,18 +1992,22 @@ async def _start_job(kind, file, x, y, w, h, auto):
         return err("Server abhi busy hai — thori dair baad try karo.", 503)
     if not auto and (None in (x, y, w, h) or w <= 0 or h <= 0):
         return err("Logo par box banao, phir bhejo.")
-    tmp = tempfile.mkdtemp(prefix="slr-job-")
+    os.makedirs(JOB_ROOT, exist_ok=True)
+    job_id = uuid.uuid4().hex[:16]
+    tmp = os.path.join(JOB_ROOT, job_id)
+    os.makedirs(tmp, exist_ok=True)
     try:
         path = await save_upload(file, tmp)
     except ValueError as e:
         shutil.rmtree(tmp, ignore_errors=True)
         return err(str(e))
-    job_id = uuid.uuid4().hex[:16]
     out = os.path.join(tmp, "saaf-video.mp4" if kind == "video"
                        else "saaf-photo.png")
     _jobs[job_id] = {"status": "queued", "progress": 0, "kind": kind,
-                     "tmp": tmp, "out": out, "created_at": time.time(),
-                     "finished_at": 0}
+                     "tmp": tmp, "out": out, "path": path,
+                     "x": x, "y": y, "w": w, "h": h, "auto": auto,
+                     "created_at": time.time(), "finished_at": 0}
+    _save_job(job_id)
     threading.Thread(target=_run_job,
                      args=(job_id, kind, path, out, x, y, w, h, auto),
                      daemon=True).start()
@@ -1753,7 +2038,8 @@ def job_status(job_id: str):
         return err("Ye kaam nahi mila — shayad time khatam ho gaya, "
                    "dobara try karo.", 404)
     out = {"ok": True, "job_id": job_id, "status": job["status"],
-           "progress": job["progress"], "kind": job["kind"]}
+           "progress": job["progress"], "kind": job["kind"],
+           "elapsed_s": int(time.time() - job["created_at"])}
     if job["status"] == "error":
         out["error"] = job["error"]
     if job["status"] == "done":
@@ -1774,6 +2060,8 @@ def job_file(job_id: str):
         media_type="video/mp4" if job["kind"] == "video" else "image/png",
         filename=name)
 
+
+_resume_jobs()
 
 # Frontend (single-server deployment). API routes above win; this only
 # serves public/ for everything else, including "/" -> index.html.

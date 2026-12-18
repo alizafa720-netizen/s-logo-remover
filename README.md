@@ -540,3 +540,63 @@ Proof: `proof/realistic-fast-v6.mp4`, `proof/fast-v6-*.png`,
 Live estimate: 93.6s x (29.0/40.6) ≈ **~67s** for the realistic
 5s job single; AI plates remain ~65% of the remaining time
 and are the floor on 0.5 vCPU without quality loss.
+
+## Long-video timeout + speed (2026-12-18)
+
+Cheena got "Bohat time lag gaya — server slow hai" again on a
+long video (live frontend had a 20-min poll cutoff). Fixes,
+not yet deployed (parent deploys):
+
+Frontend (`public/index.html`):
+- NO poll cutoff ever: polling continues until server says
+  done/error, however long the video. Progress + elapsed
+  m:ss (h:mm:ss past an hour) + "page khula rakho" hint.
+- Transient poll failures (network drop, 5xx, non-JSON during
+  restart, job 404 while resuming) retry with backoff
+  (2s -> 30s cap) instead of killing the job UI; only a
+  server-reported job error is terminal.
+- Result download retries with backoff (8 attempts); saved
+  job id resumes after reload (existing).
+
+Backend (`app.py`):
+- Background-motion check now uses ADJACENT frame pairs
+  (3 frames apart, 4 seeks) on long videos. Distant samples
+  on a 60s video are seconds apart, so a moving hand covered
+  most of the ring and static background was misread as
+  moving_bg -> slow legacy for the whole job (measured).
+  Short videos keep distant-sample pairs (extra seeks cost
+  ~10s local throttled, measured and reverted for them).
+- Frequent plate recomputes (scene cuts every few seconds)
+  fall back to legacy after 2 short gaps (<=180 frames) or
+  8 recomputes; legacy AI-run cap now applies even when the
+  job starts in reuse (keyframe interval from total frames),
+  so a mid-job fallback cannot inherit every-8-frames AI.
+- Legacy path works only on changed sub-rectangle + 48px
+  context (flow/warp/gate), skips flow on scheduled
+  keyframes, ring gate at half res.
+- Progress monotonic (job layer clamps); chunked encode
+  reports ffmpeg frame progress (clean 80% + encode 20% of
+  each chunk) so % never stalls through encode.
+
+Proof (local throttled ~1 core; live 0.5 vCPU same order):
+- 63s multi-scene/moving (looped 4.5s test, cuts every
+  1.5s — harsher than real): completes, 1512 frames,
+  480x854, 24fps, 63.30s, audio MD5 identical, logo gone
+  in viewed frames (1/30/60s), peak RSS 664MB. BUT 460.6s
+  local (~7.7 min per minute of video): 54 AI runs because
+  every scene cut + warp gate forces a keyframe. Honest
+  floor: truly moving/multi-scene long video on 0.5 vCPU
+  takes roughly 5-8x its duration; no timeout will kill
+  it now, but it is not fast.
+- 60s static-bg loop (cuts every 5s from looping): 1800
+  frames, 720x1280, 60.26s, audio MD5 identical, peak
+  670MB, 413.5s local, 19 AI runs (reuse -> legacy
+  fallback). A truly static single-scene long video stays
+  in reuse at 2 AI runs total; per-frame cost dominates.
+- Realistic 5s regression: reuse, 2 AI runs, 29.2s local
+  (= v6 28.8-29.0s), 150/150, frame 1.9s viewed clean.
+Proof: `proof/long63-multiscene-cleaned.mp4`,
+`proof/long60-static-cleaned.mp4`, `proof/long63-*.png`,
+`proof/long60-32.png`, `proof/realistic-longfix.mp4`.
+Test inputs: `test/long60-static.mp4`,
+`test/long63-multiscene.mp4` (looped existing assets).
