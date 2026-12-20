@@ -64,9 +64,40 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 
-MAX_UPLOAD_MB = max(2048, int(os.environ.get("MAX_UPLOAD_MB", "2048")))
-MAX_DURATION_S = float(os.environ.get("MAX_DURATION_S", "0"))
+def _env_int(name, default, lo=None, hi=None):
+    """Env int that can never crash the server at import: a typo'd
+    value on the host falls back to the default, out-of-range values
+    clamp (MAX_PARALLEL_JOBS=0 used to make every job queue forever,
+    a negative value crashed import outright)."""
+    try:
+        v = int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        v = default
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def _env_float(name, default, lo=None, hi=None):
+    try:
+        v = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        v = default
+    if v != v or v in (float("inf"), float("-inf")):
+        v = default
+    if lo is not None:
+        v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+MAX_UPLOAD_MB = max(2048, _env_int("MAX_UPLOAD_MB", 2048))
+MAX_DURATION_S = _env_float("MAX_DURATION_S", 0.0, lo=0.0)
 if 0 < MAX_DURATION_S < 3600:
     MAX_DURATION_S = 0  # hour-long videos must finish: no cutoff
 CRF = os.environ.get("X264_CRF", "15")
@@ -75,10 +106,19 @@ PRESET = os.environ.get("X264_PRESET", "superfast")
 # background thread and the frontend polls progress). Heavy CPU work:
 # MAX_PARALLEL_JOBS run at once, a few more may queue, beyond that the
 # user gets a friendly "server busy" message instead of a hang.
-MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
-MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "4"))
-JOB_TTL_S = int(os.environ.get("JOB_TTL_S", "86400"))  # result kept 24h
+MAX_PARALLEL_JOBS = _env_int("MAX_PARALLEL_JOBS", 1, lo=1, hi=8)
+MAX_QUEUED_JOBS = _env_int("MAX_QUEUED_JOBS", 4, lo=1, hi=64)
+JOB_TTL_S = _env_int("JOB_TTL_S", 86400, lo=60)  # result kept 24h
 JOB_ROOT = os.environ.get("JOB_ROOT", "/tmp/slr-jobs")
+# Disk guard: free-host disks are small and one job can hold a 2GB
+# input + output + chunk segments. Refuse new work before the disk
+# fills completely (a full disk crashes every running job, not just
+# the new one).
+DISK_MIN_FREE_MB = _env_int("DISK_MIN_FREE_MB", 512, lo=64)
+# Decompression-bomb guard: a crafted 30000x30000 "video" would make
+# one frame ~2.7GB and OOM-kill the whole server. 4K DCI fits under
+# this cap; anything bigger is rejected with a friendly message.
+MAX_PIXELS = _env_int("MAX_PIXELS", 4096 * 2304, lo=1_000_000)
 # AI inpainting: "auto" = HYBRID (v5, after LaMa-everywhere took
 # ~30min projected for a 5s video on Cloady 0.5vCPU: one LaMa run
 # there costs ~40s, MI-GAN ~8s). LaMa (cleanest fill) only where it
@@ -91,10 +131,10 @@ INPAINT_ENGINE = os.environ.get("INPAINT_ENGINE", "auto").lower()
 # Hybrid thresholds, from measured live per-run costs (above):
 # cheena's small bottom-right logo box ~1.2% of frame; the large
 # realistic hand-test box ~7.6%. 3% separates them with margin.
-LAMA_MAX_BOX_FRAC = float(os.environ.get("LAMA_MAX_BOX_FRAC", "0.03"))
+LAMA_MAX_BOX_FRAC = _env_float("LAMA_MAX_BOX_FRAC", 0.03, lo=0.0, hi=1.0)
 # 3 LaMa runs ~2min live + decode/encode; more than that and the
 # job stops feeling "full fast" however clean the fill is.
-LAMA_MAX_AI_RUNS = int(os.environ.get("LAMA_MAX_AI_RUNS", "3"))
+LAMA_MAX_AI_RUNS = _env_int("LAMA_MAX_AI_RUNS", 3, lo=0)
 # Keep AI sessions loaded between plates/jobs (1GB host): unloading
 # after plates forced a full 208MB LaMa session reload on every
 # recompute/fallback. Set AI_KEEP_LOADED=0 on a 512MB host.
@@ -102,16 +142,16 @@ AI_KEEP_LOADED = os.environ.get("AI_KEEP_LOADED", "1") != "0"
 # Legacy (moving-background) AI keyframe interval. 8 with LaMa:
 # flow-warp ring diff stays ~1-2 on panning scenes (measured), and
 # scene cuts / warp failure force an immediate keyframe anyway.
-AI_KEYFRAME_EVERY = max(1, int(os.environ.get("AI_KEYFRAME_EVERY", "8")))
+AI_KEYFRAME_EVERY = _env_int("AI_KEYFRAME_EVERY", 8, lo=1)
 # Long videos: cap total legacy AI runs (~8s each live) so a 26s
 # moving-bg video finishes inside the frontend wait instead of
 # timing out at 20min. Warp-quality gate still forces an AI run
 # whenever the warped fill stops matching the context ring, and
 # scene cuts always keyframe — quality guard unchanged.
-AI_MAX_RUNS = max(8, int(os.environ.get("AI_MAX_RUNS", "18")))
+AI_MAX_RUNS = _env_int("AI_MAX_RUNS", 18, lo=8)
 # MI-GAN resizes internally to 512, so a bigger input mostly costs
 # RAM/time, not quality. 384 keeps texture detail on the fill.
-AI_MAX_DIM = max(128, int(os.environ.get("AI_MAX_DIM", "384")))
+AI_MAX_DIM = _env_int("AI_MAX_DIM", 384, lo=128)
 # Plate-reuse fast path (see module docstring). REUSE_FILL=0 forces
 # the old AI-every-keyframe path (rollback / A-B measurement).
 REUSE_FILL = os.environ.get("REUSE_FILL", "1") != "0"
@@ -143,12 +183,52 @@ app = FastAPI(title="S Logo Remover")
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
-from gate import ControllerGateMiddleware
+
+# S Studio Controller Band/Chalao gate (gate.py): fail-open poll of the
+# controller; explicit "off" shows the closed screen, /health stays up.
+# When ON, requests pass through untouched — removal quality unchanged.
+from gate import ControllerGateMiddleware  # noqa: E402
+
 app.add_middleware(ControllerGateMiddleware)
 
 
 def err(msg, code=400):
     return JSONResponse({"ok": False, "error": msg}, status_code=code)
+
+
+def _disk_free_mb(path):
+    try:
+        return shutil.disk_usage(path).free // (1024 * 1024)
+    except OSError:
+        return None  # unknown: do not block work on a stat failure
+
+
+def _wait_kill(proc, timeout):
+    """Wait for a child, killing + reaping it on timeout instead of
+    raising TimeoutExpired and leaving an orphan ffmpeg eating the
+    tiny CPU/disk while the job slot is already freed."""
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            return proc.wait(timeout=10)
+        except Exception:
+            return -1
+
+
+def _kill_timer(proc, seconds):
+    """Watchdog for ffmpeg passes that stream progress: proc.wait()
+    timeouts only start after stdout EOF, so a hung ffmpeg (no
+    output, never exits) used to hold the job slot forever."""
+    timer = threading.Timer(seconds, lambda: _wait_kill(proc, 0)
+                            if proc.poll() is None else None)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 # ---------------------------------------------------------------- probe
@@ -160,11 +240,28 @@ def probe(path):
     )
     if out.returncode != 0:
         raise ValueError("File parhi nahi ja saki — sahi video/photo bhejo.")
-    data = json.loads(out.stdout)
-    v = next((s for s in data["streams"] if s["codec_type"] == "video"), None)
-    a = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
-    if not v:
-        raise ValueError("Is file mein video nahi mili.")
+    try:
+        data = json.loads(out.stdout)
+        streams = data["streams"]
+        v = next((s for s in streams if s["codec_type"] == "video"), None)
+        a = next((s for s in streams if s["codec_type"] == "audio"), None)
+        if not v:
+            raise ValueError("Is file mein video nahi mili.")
+        w, h = int(v["width"]), int(v["height"])
+        duration = float(data.get("format", {}).get("duration")
+                         or v.get("duration") or 0)
+    except ValueError:
+        raise
+    except Exception:
+        # Malformed probe output used to escape as a raw KeyError/
+        # JSON error -> 500 page + leaked tmp dir on sync routes.
+        raise ValueError("File parhi nahi ja saki — sahi video/photo bhejo.")
+    if w < 2 or h < 2 or w * h > MAX_PIXELS:
+        raise ValueError(
+            "Video ka size bohat bara hai — 4K ya is se chhoti video bhejo.")
+    if duration != duration or duration in (float("inf"), float("-inf")) \
+            or duration < 0:
+        duration = 0.0
     fps = 30.0
     for key in ("avg_frame_rate", "r_frame_rate"):
         try:
@@ -174,11 +271,14 @@ def probe(path):
                 break
         except Exception:
             pass
+    if fps != fps or fps <= 0 or fps > 240:
+        raise ValueError("Video ka frame rate samajh nahi aaya — "
+                         "doosri video try karo.")
     return {
-        "w": int(v["width"]), "h": int(v["height"]), "fps": fps,
-        "duration": float(data["format"].get("duration") or v.get("duration") or 0),
+        "w": w, "h": h, "fps": fps,
+        "duration": duration,
         "has_audio": a is not None,
-        "audio_codec": a["codec_name"] if a else None,
+        "audio_codec": a.get("codec_name") if a else None,
     }
 
 
@@ -240,7 +340,7 @@ def inpaint_crop_opencv(crop, mask):
 # ~570MB process RSS (mallopt + arena off, measured), so 2 parallel
 # jobs on the 1GB host share the model instead of doubling it.
 _ai_sessions = {}        # engine -> session (hybrid: both cached)
-_ai_failed = set()       # engines that failed to load
+_ai_failed = {}          # engine -> retry-after time (cooldown)
 _ai_lock = threading.Lock()
 _ai_infer_lock = threading.Lock()
 ENGINE_USED = "hybrid-auto" if INPAINT_ENGINE == "auto" \
@@ -279,22 +379,44 @@ def _model_dir():
     return "/tmp"
 
 
-def _download_model(path, url, sha256):
+def _download_model(path, url, sha256, expected_bytes=None):
+    """Download with a size cap + total deadline. urlopen's timeout
+    is per-read, so a slow-drip response used to hold _ai_lock (and
+    therefore every AI job) forever; a failed download also left a
+    stale .part file eating disk."""
     import urllib.request
     tmp = path + ".part"
     req = urllib.request.Request(url,
                                  headers={"User-Agent": "s-logo-remover"})
-    with urllib.request.urlopen(req, timeout=180) as resp, \
-            open(tmp, "wb") as fh:
-        shutil.copyfileobj(resp, fh, 1024 * 256)
-    digest = hashlib.sha256()
-    with open(tmp, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 256), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != sha256:
-        os.remove(tmp)
-        raise ValueError("model checksum mismatch")
-    os.replace(tmp, path)
+    cap = expected_bytes + 1024 * 1024 if expected_bytes else None
+    deadline = time.monotonic() + 1800
+    try:
+        size = 0
+        with urllib.request.urlopen(req, timeout=60) as resp, \
+                open(tmp, "wb") as fh:
+            while True:
+                if time.monotonic() > deadline:
+                    raise ValueError("model download timeout")
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if cap and size > cap:
+                    raise ValueError("model download too large")
+                fh.write(chunk)
+        digest = hashlib.sha256()
+        with open(tmp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 256), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != sha256:
+            raise ValueError("model checksum mismatch")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _load_session(engine):
@@ -303,17 +425,17 @@ def _load_session(engine):
         path = os.path.join(_model_dir(), "lama_fp32.onnx")
         if not (os.path.exists(path)
                 and os.path.getsize(path) == LAMA_MODEL_BYTES):
-            _download_model(path, LAMA_MODEL_URL, LAMA_MODEL_SHA256)
+            _download_model(path, LAMA_MODEL_URL, LAMA_MODEL_SHA256,
+                            LAMA_MODEL_BYTES)
     else:
         path = os.path.join(_model_dir(), "migan_pipeline_v2.onnx")
         if not (os.path.exists(path)
                 and os.path.getsize(path) == 28079181):
-            _download_model(path, MODEL_URL, MODEL_SHA256)
+            _download_model(path, MODEL_URL, MODEL_SHA256, 28079181)
     opts = ort.SessionOptions()
     # 2 threads measured ~15-20% faster than 1 for MI-GAN on a
     # 1.5-CPU box (7.5-7.9s vs 8.9-10.1s/run); 4 was slower.
-    opts.intra_op_num_threads = max(
-        1, int(os.environ.get("AI_THREADS", "2")))
+    opts.intra_op_num_threads = _env_int("AI_THREADS", 2, lo=1, hi=16)
     opts.inter_op_num_threads = 1
     # Without this the ONNX arena grows run after run
     # (measured 515MB -> 923MB peak on MI-GAN; LaMa 962MB -> 570MB
@@ -346,15 +468,18 @@ def _get_ai_session(engine=None):
         for eng in order:
             if eng in _ai_sessions:
                 return eng, _ai_sessions[eng]
-            if eng in _ai_failed:
-                continue
+            if _ai_failed.get(eng, 0) > time.monotonic():
+                continue  # cooldown; retry later, not never
             try:
                 _ai_sessions[eng] = _load_session(eng)
                 if INPAINT_ENGINE != "auto":
                     ENGINE_USED = eng + "-ai"
                 return eng, _ai_sessions[eng]
             except Exception:
-                _ai_failed.add(eng)
+                # A transient network failure at startup used to
+                # disable the engine (blurry OpenCV fallback) until
+                # the next restart. Retry after 10 minutes.
+                _ai_failed[eng] = time.monotonic() + 600
     return None, None
 
 
@@ -1321,16 +1446,19 @@ def detect_box(frames):
 
 def sample_frames(path, count=12):
     cap = cv2.VideoCapture(path)
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-    frames = []
-    if total > 0:
-        for i in range(count):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(total * (i + 0.5) / count))
-            ok, f = cap.read()
-            if ok:
-                frames.append(f)
-    cap.release()
-    return frames
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        frames = []
+        if total > 0:
+            for i in range(count):
+                cap.set(cv2.CAP_PROP_POS_FRAMES,
+                        int(total * (i + 0.5) / count))
+                ok, f = cap.read()
+                if ok:
+                    frames.append(f)
+        return frames
+    finally:
+        cap.release()
 
 
 def _decoder(path):
@@ -1393,6 +1521,7 @@ def _pass_b_overlay(path, out, info, tmp_path, sub_w, sub_h,
     cmd += _encode_args(info, out)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
+    watchdog = _kill_timer(proc, 900)
     written = 0
     tail = []
     try:
@@ -1407,10 +1536,12 @@ def _pass_b_overlay(path, out, info, tmp_path, sub_w, sub_h,
                     pass
                 if progress_cb and frames:
                     progress_cb(min(99, 55 + int(written * 44 / frames)))
-        rc = proc.wait(timeout=900)
+        rc = _wait_kill(proc, 60)
     except Exception:
-        proc.kill()
+        _wait_kill(proc, 0)
         return None
+    finally:
+        watchdog.cancel()
     if rc != 0 or written < frames * 0.9:
         return None
     return written
@@ -1434,6 +1565,21 @@ def _pass_b_python(path, out, info, tmp_path, crop_box, sub,
     dec = _decoder(path)
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE,
                            stderr=subprocess.PIPE)
+    # Drain encoder stderr concurrently: an unread PIPE fills at
+    # ~64KB, then ffmpeg blocks writing errors while we block
+    # writing frames to its stdin — a permanent deadlock that
+    # held the job slot forever.
+    enc_tail = []
+    def _drain():
+        try:
+            for line in enc.stderr:
+                enc_tail.append(line)
+                if len(enc_tail) > 20:
+                    enc_tail.pop(0)
+        except Exception:
+            pass
+    drainer = threading.Thread(target=_drain, daemon=True)
+    drainer.start()
     written = 0
     try:
         with open(tmp_path, "rb") as fh:
@@ -1448,19 +1594,24 @@ def _pass_b_python(path, out, info, tmp_path, crop_box, sub,
                       crop_box[0] + sx0:crop_box[0] + sx1] = \
                     np.frombuffer(chunk, np.uint8).reshape(
                         sy1 - sy0, sx1 - sx0, 3)
-                enc.stdin.write(frame.tobytes())
+                try:
+                    enc.stdin.write(frame.tobytes())
+                except BrokenPipeError:
+                    break  # encoder died; error raised below
                 written += 1
                 if progress_cb and frames and written % 10 == 0:
                     progress_cb(min(99, 55 + int(written * 44 / frames)))
     finally:
         dec.stdout.close()
-        dec.wait(timeout=60)
+        _wait_kill(dec, 60)
         try:
             enc.stdin.close()
-        except BrokenPipeError:
+        except (BrokenPipeError, OSError):
             pass
-    enc_err = enc.stderr.read().decode(errors="replace")
-    if enc.wait(timeout=900) != 0 or written < frames * 0.9:
+    rc = _wait_kill(enc, 900)
+    drainer.join(timeout=5)
+    if rc != 0 or written < frames * 0.9:
+        enc_err = b"".join(enc_tail).decode(errors="replace")
         raise ValueError("Video ban nahi saki. " + enc_err[-300:])
     return written
 
@@ -1564,7 +1715,7 @@ def process_video(path, out, info, box, progress_cb=None, stats=None, checkpoint
                                 55, 8 + int(frames * 47 / total)))
             finally:
                 dec.stdout.close()
-                dec.wait(timeout=60)
+                _wait_kill(dec, 60)
         # Quality lock guard: never hand back a truncated video.
         if frames == 0 or (total and frames < total * 0.9):
             raise ValueError(
@@ -1606,7 +1757,7 @@ def process_video(path, out, info, box, progress_cb=None, stats=None, checkpoint
     return frames
 
 
-CHUNK_S = float(os.environ.get("CHUNK_S", "60"))
+CHUNK_S = _env_float("CHUNK_S", 60.0, lo=10.0, hi=600.0)  # 0 used to divide-by-zero
 
 
 def _decoder_range(path, start_s, dur_s):
@@ -1630,7 +1781,11 @@ def process_video_chunked(path, out, info, box, progress_cb=None,
     total = max(1, int(duration * fps))
     box = _expand_box(box, W, H)
     crop_box = _crop_box_for(box, W, H)
-    work = checkpoint_dir or tempfile.mkdtemp(prefix="slr-chunks-")
+    # No checkpoint dir (sync route): work inside the output's own
+    # tmp dir so the caller's cleanup removes segments too. A bare
+    # mkdtemp here leaked every segment file forever.
+    work = checkpoint_dir or os.path.join(
+        os.path.dirname(os.path.abspath(out)), "chunks-tmp")
     os.makedirs(work, exist_ok=True)
     try:
         analysis = analyze_samples(path, crop_box, box)
@@ -1648,7 +1803,8 @@ def process_video_chunked(path, out, info, box, progress_cb=None,
         meta_p = os.path.join(work, f"seg{ci:04d}.json")
         if os.path.exists(seg) and os.path.exists(meta_p):
             try:
-                frames_done += json.load(open(meta_p))["frames"]
+                with open(meta_p) as fh:
+                    frames_done += json.load(fh)["frames"]
                 seg_files.append(seg)
                 if progress_cb:
                     progress_cb(min(95, int(frames_done * 95 / total)))
@@ -1686,10 +1842,14 @@ def process_video_chunked(path, out, info, box, progress_cb=None,
                             (frames_done + frames * 0.8) * 95 / total)))
         finally:
             dec.stdout.close()
-            dec.wait(timeout=60)
+            _wait_kill(dec, 60)
         ai_runs += cleaner.ai_runs
         del cleaner
         if frames == 0:
+            try:
+                os.remove(crops)
+            except OSError:
+                pass
             raise ValueError("Video ka hissa parha nahi ja saka.")
         # Encode this segment: original segment + cleaned sub-rect.
         tmp_seg = seg + ".part.mp4"
@@ -1710,9 +1870,12 @@ def process_video_chunked(path, out, info, box, progress_cb=None,
         cmd[1:1] = ["-progress", "pipe:2"]
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, text=True)
+        watchdog = _kill_timer(proc, 3600)
         err_tail = []
         for line in proc.stderr:
             err_tail.append(line)
+            if len(err_tail) > 20:
+                err_tail.pop(0)
             if progress_cb and line.startswith("frame="):
                 try:
                     enc = int(line.split("=", 1)[1])
@@ -1721,16 +1884,22 @@ def process_video_chunked(path, out, info, box, progress_cb=None,
                             1.0, enc / max(1, frames)))) * 95 / total)))
                 except ValueError:
                     pass
-        proc.wait(timeout=3600)
-        class R:  # minimal CompletedProcess stand-in
-            returncode = proc.returncode
-            stderr = "".join(err_tail[-20:])
-        r = R()
-        os.remove(crops)
-        if r.returncode != 0 or not os.path.exists(tmp_seg):
-            raise ValueError("Video ban nahi saki. " + r.stderr[-300:])
+        rc = _wait_kill(proc, 60)
+        watchdog.cancel()
+        try:
+            os.remove(crops)
+        except OSError:
+            pass
+        if rc != 0 or not os.path.exists(tmp_seg):
+            try:
+                os.remove(tmp_seg)
+            except OSError:
+                pass
+            raise ValueError("Video ban nahi saki. "
+                             + "".join(err_tail[-20:])[-300:])
         os.replace(tmp_seg, seg)
-        json.dump({"frames": frames}, open(meta_p, "w"))
+        with open(meta_p, "w") as fh:
+            json.dump({"frames": frames}, fh)
         frames_done += frames
         seg_files.append(seg)
         if progress_cb:
@@ -1761,10 +1930,22 @@ def process_video_chunked(path, out, info, box, progress_cb=None,
 
 
 def process_photo(path, out, x, y, w, h, auto):
+    # Dimension guard BEFORE decoding where possible: a crafted
+    # gigapixel image would OOM the whole server in imread.
+    try:
+        probe(path)
+    except ValueError as e:
+        if "bohat bara" in str(e):
+            raise
+    except Exception:
+        pass
     img = cv2.imread(path, cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("Photo parhi nahi ja saki — JPG/PNG bhejo.")
     H, W = img.shape[:2]
+    if W * H > MAX_PIXELS:
+        raise ValueError(
+            "Photo ka size bohat bara hai — chhoti photo bhejo.")
     if auto:
         box, _ = detect_box([img])
         if box is None:
@@ -1782,18 +1963,35 @@ def process_photo(path, out, x, y, w, h, auto):
 # ------------------------------------------------------------------ routes
 @app.get("/health")
 def health():
+    with _jobs_lock:
+        active = sum(1 for v in _jobs.values()
+                     if v.get("status") == "running")
+        queued = sum(1 for v in _jobs.values()
+                     if v.get("status") in ("queued", "uploading"))
     return {"ok": True, "service": "s-logo-remover", "engine": ENGINE_USED,
-            "crf": CRF, "max_upload_mb": MAX_UPLOAD_MB}
+            "crf": CRF, "max_upload_mb": MAX_UPLOAD_MB,
+            "active_jobs": active, "queued_jobs": queued,
+            "disk_free_mb": _disk_free_mb(JOB_ROOT)}
 
 
 async def save_upload(file: UploadFile, tmp):
     size = 0
-    path = os.path.join(tmp, "input" + os.path.splitext(file.filename or "")[1][:8])
+    ext = os.path.splitext(file.filename or "")[1][:8]
+    ext = "." + "".join(c for c in ext[1:] if c.isalnum()) if ext else ""
+    path = os.path.join(tmp, "input" + ext)
     with open(path, "wb") as fh:
         while chunk := await file.read(1024 * 1024):
             size += len(chunk)
             if size > MAX_UPLOAD_MB * 1024 * 1024:
                 raise ValueError(f"File bohat bari hai (max {MAX_UPLOAD_MB}MB).")
+            # Stop before the disk is completely full: a full disk
+            # kills every running job, not just this upload.
+            if size % (64 * 1024 * 1024) < 1024 * 1024:
+                free = _disk_free_mb(tmp)
+                if free is not None and free < 128:
+                    raise ValueError(
+                        "Server par jagah khatam ho gayi hai — "
+                        "thodi dair baad try karo.")
             fh.write(chunk)
     if size == 0:
         raise ValueError("File khaali hai.")
@@ -1811,17 +2009,44 @@ def resolve_box(path, info, x, y, w, h, auto):
     return box_pixels(x, y, w, h, info["w"], info["h"]), None
 
 
+class _ServerBusy(Exception):
+    pass
+
+
+def _heavy_sync(fn, *args):
+    """Sync-route heavy work: same slot limit as jobs, so a direct
+    /remove-video call can never run beside MAX_PARALLEL_JOBS jobs
+    and OOM the host. Runs in a threadpool (caller), never on the
+    event loop — previously one sync call froze /health, polling
+    and the gate for the whole cleaning duration."""
+    if not _job_slots.acquire(blocking=False):
+        raise _ServerBusy()
+    try:
+        return fn(*args)
+    finally:
+        _job_slots.release()
+
+
 @app.post("/detect")
 async def detect(file: UploadFile = File(...)):
     tmp = tempfile.mkdtemp(prefix="slr-")
     try:
         path = await save_upload(file, tmp)
-        img = cv2.imread(path)
-        if img is not None and not (file.content_type or "").startswith("video"):
-            frames = [img]
-        else:
-            frames = sample_frames(path)
-        box, conf = detect_box(frames)
+
+        def _detect():
+            img = cv2.imread(path)
+            if img is not None and \
+                    not (file.content_type or "").startswith("video"):
+                if img.shape[0] * img.shape[1] > MAX_PIXELS:
+                    raise ValueError(
+                        "Photo ka size bohat bara hai — chhoti photo bhejo.")
+                frames = [img]
+            else:
+                probe(path)  # dimension/fps guard before sampling
+                frames = sample_frames(path)
+            return detect_box(frames)
+
+        box, conf = await run_in_threadpool(_detect)
         if box is None:
             return {"ok": True, "found": False,
                     "message": "Logo nahi mila — khud box banao."}
@@ -1829,6 +2054,10 @@ async def detect(file: UploadFile = File(...)):
                 "box": {"x": box[0], "y": box[1], "w": box[2], "h": box[3]}}
     except ValueError as e:
         return err(str(e))
+    except subprocess.TimeoutExpired:
+        return err("Server par time zyada lag gaya — chhoti file try karo.", 500)
+    except Exception:
+        return err("Kuch masla ho gaya — dobara try karo.", 500)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1839,16 +2068,30 @@ async def remove_photo(file: UploadFile = File(...),
                        w: float = Form(None), h: float = Form(None),
                        auto: int = Form(0)):
     tmp = tempfile.mkdtemp(prefix="slr-")
+    keep = False  # FileResponse background deletes tmp on success
     try:
         path = await save_upload(file, tmp)
         out = os.path.join(tmp, "saaf-photo.png")
-        process_photo(path, out, x, y, w, h, auto)
+        await run_in_threadpool(
+            _heavy_sync, process_photo, path, out, x, y, w, h, auto)
+        keep = True
         return FileResponse(out, media_type="image/png",
                             filename="saaf-photo.png",
                             background=BackgroundTask(
                                 shutil.rmtree, tmp, ignore_errors=True))
+    except _ServerBusy:
+        return err("Server abhi busy hai — thori dair baad try karo.", 503)
     except ValueError as e:
         return err(str(e))
+    except subprocess.TimeoutExpired:
+        return err("Server par time zyada lag gaya — chhoti photo try karo.", 500)
+    except Exception:
+        return err("Kuch masla ho gaya — dobara try karo.", 500)
+    finally:
+        if not keep:
+            # Error/disconnect used to leak the uploaded file in
+            # /tmp forever; enough errors filled the disk.
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 @app.post("/remove-video")
@@ -1858,28 +2101,42 @@ async def remove_video(file: UploadFile = File(...),
                        auto: int = Form(0)):
     tmp = tempfile.mkdtemp(prefix="slr-")
     t0 = time.time()
+    keep = False
     try:
         path = await save_upload(file, tmp)
-        info = probe(path)
-        if MAX_DURATION_S and info["duration"] > MAX_DURATION_S:
-            return err(f"Video bohat lambi hai (max {int(MAX_DURATION_S)} second).")
-        box, conf = resolve_box(path, info, x, y, w, h, auto)
-        out = os.path.join(tmp, "saaf-video.mp4")
-        frames = process_video(path, out, info, box)
 
+        def _work():
+            info = probe(path)
+            if MAX_DURATION_S and info["duration"] > MAX_DURATION_S:
+                raise ValueError(
+                    f"Video bohat lambi hai (max {int(MAX_DURATION_S)} second).")
+            box, conf = resolve_box(path, info, x, y, w, h, auto)
+            out = os.path.join(tmp, "saaf-video.mp4")
+            frames = process_video(path, out, info, box)
+            return out, frames, box, conf
+
+        out, frames, box, conf = await run_in_threadpool(_heavy_sync, _work)
         headers = {"X-Frames": str(frames),
                    "X-Seconds": f"{time.time() - t0:.1f}",
                    "X-Box": ",".join(str(v) for v in box)}
         if conf is not None:
             headers["X-Detect-Confidence"] = str(conf)
+        keep = True
         return FileResponse(out, media_type="video/mp4",
                             filename="saaf-video.mp4", headers=headers,
                             background=BackgroundTask(
                                 shutil.rmtree, tmp, ignore_errors=True))
+    except _ServerBusy:
+        return err("Server abhi busy hai — thori dair baad try karo.", 503)
     except ValueError as e:
         return err(str(e))
     except subprocess.TimeoutExpired:
         return err("Server par time zyada lag gaya — chhoti video try karo.", 500)
+    except Exception:
+        return err("Kuch masla ho gaya — dobara try karo.", 500)
+    finally:
+        if not keep:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ------------------------------------------------------------ job system
@@ -1905,44 +2162,109 @@ def _save_job(job_id):
 
 def _resume_jobs():
     """After a server restart, reload saved jobs; unfinished ones
-    resume (chunked videos skip finished segments)."""
+    resume (chunked videos skip finished segments). A job whose
+    input/output vanished (disk cleanup, partial write) becomes a
+    clean error — previously it stayed "running" forever, eating a
+    queue slot and polling forever. One corrupt job.json must not
+    abort resuming the rest."""
     try:
         os.makedirs(JOB_ROOT, exist_ok=True)
-        for name in os.listdir(JOB_ROOT):
-            meta = os.path.join(JOB_ROOT, name, "job.json")
-            if not os.path.exists(meta):
-                continue
-            try:
-                job = json.load(open(meta))
-            except Exception:
-                continue
-            _jobs[name] = job
-            if job["status"] in ("queued", "running") and \
-                    os.path.exists(job.get("path") or ""):
-                job["status"] = "queued"
-                threading.Thread(
-                    target=_run_job,
-                    args=(name, job["kind"], job["path"], job["out"],
-                          job.get("x"), job.get("y"), job.get("w"),
-                          job.get("h"), job.get("auto") or 0),
-                    daemon=True).start()
+        names = os.listdir(JOB_ROOT)
     except Exception:
-        pass
+        return
+    for name in names:
+        try:
+            meta = os.path.join(JOB_ROOT, name, "job.json")
+            if not os.path.exists(meta) or name in _jobs:
+                continue
+            with open(meta) as fh:
+                job = json.load(fh)
+            if not isinstance(job, dict):
+                continue
+            job.setdefault("tmp", os.path.join(JOB_ROOT, name))
+            job.setdefault("progress", 0)
+            job.setdefault("kind", "video")
+            job.setdefault("created_at", time.time())
+            job.setdefault("finished_at", 0)
+            status = job.get("status")
+            if status in ("queued", "running", "uploading"):
+                if status != "uploading" and job.get("path") and \
+                        os.path.exists(job["path"]) and job.get("out"):
+                    job["status"] = "queued"
+                    _jobs[name] = job
+                    threading.Thread(
+                        target=_run_job,
+                        args=(name, job["kind"], job["path"], job["out"],
+                              job.get("x"), job.get("y"), job.get("w"),
+                              job.get("h"), job.get("auto") or 0),
+                        daemon=True).start()
+                else:
+                    job["status"] = "error"
+                    job["error"] = ("Server restart ho gaya tha — "
+                                    "dobara try karo.")
+                    job["finished_at"] = time.time()
+                    _jobs[name] = job
+                    _save_job(name)
+            elif status == "done" and not (
+                    job.get("out") and os.path.exists(job["out"])):
+                job["status"] = "error"
+                job["error"] = "Saaf file nahi mili — dobara try karo."
+                job["finished_at"] = job.get("finished_at") or time.time()
+                _jobs[name] = job
+                _save_job(name)
+            elif status in ("done", "error"):
+                _jobs[name] = job
+            else:
+                job["status"] = "error"
+                job["error"] = "Kuch masla ho gaya — dobara try karo."
+                job["finished_at"] = time.time()
+                _jobs[name] = job
+                _save_job(name)
+        except Exception:
+            continue
 
 
 def _cleanup_jobs():
+    """Drop expired finished jobs and orphan job dirs (crash during
+    upload left dirs with no job.json that were never cleaned, so
+    the disk filled a little more every crash). rmtree happens
+    OUTSIDE the lock: deleting a 2GB dir under _jobs_lock blocked
+    every new job admission and status poll."""
     now = time.time()
+    dead_dirs = []
     with _jobs_lock:
         dead = [j for j, v in _jobs.items()
-                if v["status"] in ("done", "error")
-                and now - v["finished_at"] > JOB_TTL_S]
+                if (v.get("status") in ("done", "error")
+                    and now - (v.get("finished_at")
+                               or v.get("created_at") or now) > JOB_TTL_S)
+                or (v.get("status") == "uploading"
+                    and now - (v.get("created_at") or now) > JOB_TTL_S)]
         for j in dead:
-            shutil.rmtree(_jobs[j]["tmp"], ignore_errors=True)
+            dead_dirs.append(_jobs[j].get("tmp"))
             del _jobs[j]
+        known = set(_jobs)
+    for d in dead_dirs:
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
+    try:
+        for name in os.listdir(JOB_ROOT):
+            if name in known:
+                continue
+            p = os.path.join(JOB_ROOT, name)
+            try:
+                # 1h grace: never race a just-created dir.
+                if os.path.isdir(p) and now - os.path.getmtime(p) > 3600:
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _run_job(job_id, kind, path, out, x, y, w, h, auto):
-    job = _jobs[job_id]
+    job = _jobs.get(job_id)
+    if job is None:
+        return
     with _job_slots:  # bounded concurrency; extra jobs wait as "queued"
         job["status"] = "running"
         job["progress"] = 1
@@ -1972,43 +2294,75 @@ def _run_job(job_id, kind, path, out, x, y, w, h, auto):
                 job["progress"] = 100
             job["status"] = "done"
             job["seconds"] = round(time.time() - t0, 1)
+        except subprocess.TimeoutExpired:
+            job["status"] = "error"
+            job["error"] = ("Server par time zyada lag gaya — "
+                            "chhoti video try karo.")
         except Exception as e:  # surfaced to the user, never a raw 500 page
             job["status"] = "error"
             job["error"] = str(e) or "Kuch masla ho gaya — dobara try karo."
         finally:
             job["finished_at"] = time.time()
             _save_job(job_id)
-            if job["status"] == "done":
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            # Terminal state: input + chunk segments are dead weight
+            # (a failed 2GB upload used to sit on disk for 24h, and
+            # a done long video kept segments + output = 2x disk).
+            # Only the result + job.json stay for the TTL.
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            shutil.rmtree(os.path.join(job["tmp"], "chunks"),
+                          ignore_errors=True)
 
 
 async def _start_job(kind, file, x, y, w, h, auto):
     _cleanup_jobs()
-    with _jobs_lock:
-        active = sum(1 for v in _jobs.values()
-                     if v["status"] in ("queued", "running"))
-    if active >= MAX_QUEUED_JOBS:
-        return err("Server abhi busy hai — thori dair baad try karo.", 503)
     if not auto and (None in (x, y, w, h) or w <= 0 or h <= 0):
         return err("Logo par box banao, phir bhejo.")
-    os.makedirs(JOB_ROOT, exist_ok=True)
+    free = _disk_free_mb(JOB_ROOT) if os.path.isdir(JOB_ROOT) else None
+    if free is not None and free < DISK_MIN_FREE_MB:
+        return err("Server par jagah khatam ho gayi hai — "
+                   "thodi dair baad try karo.", 503)
+    # Reserve the queue slot BEFORE the upload: counting first and
+    # registering after a multi-GB upload let unlimited concurrent
+    # uploads all pass the busy check and fill the disk.
     job_id = uuid.uuid4().hex[:16]
     tmp = os.path.join(JOB_ROOT, job_id)
-    os.makedirs(tmp, exist_ok=True)
-    try:
-        path = await save_upload(file, tmp)
-    except ValueError as e:
-        shutil.rmtree(tmp, ignore_errors=True)
-        return err(str(e))
     out = os.path.join(tmp, "saaf-video.mp4" if kind == "video"
                        else "saaf-photo.png")
-    _jobs[job_id] = {"status": "queued", "progress": 0, "kind": kind,
-                     "tmp": tmp, "out": out, "path": path,
-                     "x": x, "y": y, "w": w, "h": h, "auto": auto,
-                     "created_at": time.time(), "finished_at": 0}
+    with _jobs_lock:
+        active = sum(1 for v in _jobs.values()
+                     if v.get("status") in ("queued", "running",
+                                            "uploading"))
+        if active >= MAX_QUEUED_JOBS:
+            return err("Server abhi busy hai — thori dair baad try karo.", 503)
+        _jobs[job_id] = {"status": "uploading", "progress": 0,
+                         "kind": kind, "tmp": tmp, "out": out,
+                         "path": None, "x": x, "y": y, "w": w, "h": h,
+                         "auto": auto, "created_at": time.time(),
+                         "finished_at": 0}
+    try:
+        os.makedirs(tmp, exist_ok=True)
+        path = await save_upload(file, tmp)
+    except ValueError as e:
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return err(str(e))
+    except BaseException:
+        # Client disconnect / cancellation mid-upload: free the
+        # reserved slot and the partial file, then propagate.
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    job = _jobs.get(job_id)
+    if job is None:  # cleaned up while uploading (stale-upload TTL)
+        shutil.rmtree(tmp, ignore_errors=True)
+        return err("Server abhi busy hai — thori dair baad try karo.", 503)
+    job["path"] = path
+    job["status"] = "queued"
     _save_job(job_id)
     threading.Thread(target=_run_job,
                      args=(job_id, kind, path, out, x, y, w, h, auto),
@@ -2039,12 +2393,17 @@ def job_status(job_id: str):
     if not job:
         return err("Ye kaam nahi mila — shayad time khatam ho gaya, "
                    "dobara try karo.", 404)
-    out = {"ok": True, "job_id": job_id, "status": job["status"],
-           "progress": job["progress"], "kind": job["kind"],
-           "elapsed_s": int(time.time() - job["created_at"])}
-    if job["status"] == "error":
-        out["error"] = job["error"]
-    if job["status"] == "done":
+    # .get everywhere: a resumed/legacy job dict missing a key used
+    # to 500 every poll, so the frontend retried forever.
+    out = {"ok": True, "job_id": job_id,
+           "status": job.get("status", "error"),
+           "progress": job.get("progress") or 0,
+           "kind": job.get("kind", "video"),
+           "elapsed_s": int(time.time()
+                            - (job.get("created_at") or time.time()))}
+    if job.get("status") == "error":
+        out["error"] = job.get("error") or "Kuch masla ho gaya — dobara try karo."
+    if job.get("status") == "done":
         out["seconds"] = job.get("seconds")
         out["download"] = f"/jobs/{job_id}/file"
     return out
@@ -2054,12 +2413,13 @@ def job_status(job_id: str):
 def job_file(job_id: str):
     _cleanup_jobs()
     job = _jobs.get(job_id)
-    if not job or job["status"] != "done" or not os.path.exists(job["out"]):
+    if not job or job.get("status") != "done" or not job.get("out") \
+            or not os.path.exists(job["out"]):
         return err("Saaf file abhi tayyar nahi — thora intezar karo.", 404)
     name = os.path.basename(job["out"])
     return FileResponse(
         job["out"],
-        media_type="video/mp4" if job["kind"] == "video" else "image/png",
+        media_type="video/mp4" if job.get("kind") == "video" else "image/png",
         filename=name)
 
 
