@@ -143,6 +143,8 @@ app = FastAPI(title="S Logo Remover")
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
+from gate import ControllerGateMiddleware
+app.add_middleware(ControllerGateMiddleware)
 
 
 def err(msg, code=400):
