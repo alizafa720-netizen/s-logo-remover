@@ -299,6 +299,15 @@ ov.addEventListener("pointerup",()=>{
   hint("✅ Jagah select ho gayi — ab Logo Remove Karo dabao");
 });
 
+// fetch jo hang ho jaye to hamesha ke liye atka na rahe: timeout par
+// abort, caller isay transient samajh kar dobara try karta hai.
+async function fetchTimeout(url, opts, ms){
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(), ms);
+  try{ return await fetch(url, Object.assign({}, opts, {signal:ctl.signal})); }
+  finally{ clearTimeout(timer); }
+}
+
 // ---- auto detect ----
 $("autoBtn").onclick=async()=>{
   if(!file||busy) return;
@@ -307,7 +316,7 @@ $("autoBtn").onclick=async()=>{
   hint("🤖 AI logo dhoond raha hai...");
   try{
     const fd=new FormData(); fd.append("file",file);
-    const r=await fetch(API_BASE+"/detect",{method:"POST",body:fd});
+    const r=await fetchTimeout(API_BASE+"/detect",{method:"POST",body:fd},180000);
     const d=await r.json().catch(()=>null);
     if(!r.ok||!d) throw new Error((d&&d.error)||"Server se jawab nahi aaya — dobara try karo.");
     if(d.found&&d.box){
@@ -320,7 +329,9 @@ $("autoBtn").onclick=async()=>{
       showErr("Auto Detect ko logo nahi mila. Neeche 'Khud Try Karo' dabao aur logo par khud box banao.");
     }
   }catch(err){
-    showErr(err.message==="Failed to fetch"
+    showErr(err.name==="AbortError"
+      ? "Server jawab dene mein bohat dair kar raha hai — dobara try karo, ya khud box bana lo."
+      : err.message==="Failed to fetch"
       ? "Server se rabta nahi ho raha — internet check karke dobara try karo."
       : err.message);
     hint("Kuch masla ho gaya — dobara try karo");
@@ -381,7 +392,7 @@ function pollJob(id, started, fails){
   const delay=fails?Math.min(30000,2000*Math.pow(2,fails-1)):2000;
   pollTimer=setTimeout(async()=>{
     try{
-      const r=await fetch(API_BASE+"/jobs/"+id);
+      const r=await fetchTimeout(API_BASE+"/jobs/"+id,{},20000);
       const d=await r.json().catch(()=>null);
       if(!r.ok||!d){
         const e=new Error((d&&d.error)||"Server se jawab nahi aaya.");
@@ -403,14 +414,16 @@ function pollJob(id, started, fails){
       else if(d.status==="done"){ localStorage.removeItem("slr_job"); setProgress(100,"Ho gaya!"); await fetchResult(id); return; }
       pollJob(id, started, 0);
     }catch(err){
-      if(!err.terminal && (err.transient || err.message==="Failed to fetch")){
+      if(!err.terminal && fails<60 && (err.transient || err.name==="AbortError" || err.message==="Failed to fetch")){
         setProgress(parseInt($("progPct").textContent)||5,
           "Rabta dobara jod raha hai... kaam server par chal raha hai, page khula rakho");
         pollJob(id, started, fails+1); return;
       }
       localStorage.removeItem("slr_job");
       setBusy(false); $("prog").style.display="none";
-      showErr(err.message);
+      showErr(fails>=60
+        ? "Server se bohat dair se rabta nahi ho raha — page dobara kholo, kaam server par mehfooz ho sakta hai."
+        : err.message);
       hint("Kuch masla ho gaya — dobara try karo");
     }
   }, delay);
