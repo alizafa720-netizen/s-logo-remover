@@ -11,6 +11,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py .
+COPY gate.py .
 COPY public ./public
 
 # Hosts inject PORT; default 8000 for local docker run.
