@@ -14,6 +14,12 @@ site; the optional "ads" field is tolerated and ignored (no ads placed).
 server truthfully even while the website is band.
 
 Kill switch without code change: set env GATE_ENABLED=0 and restart.
+
+Live-user presence (v4): when ON, a tiny snippet is injected into 200
+text/html responses only (the homepage), pinging the controller every 30s
+with a random tab id so the controller can count "abhi website par log".
+Downloads, job polling, uploads and every non-HTML response pass through
+byte-for-byte untouched; encoded/range/attachment responses are skipped.
 """
 import asyncio
 import json
@@ -52,6 +58,11 @@ _CLOSED_HTML = (
 
 _API_PREFIXES = ("/jobs", "/detect", "/remove-photo", "/remove-video")
 
+PRESENCE_SNIPPET = (
+    "<script>(function(){try{var k='sctl-sid',sid=null;try{sid=sessionStorage.getItem(k);}catch(e){}if(!sid||!/^[A-Za-z0-9_-]{16,64}$/.test(sid)){sid='';var a=new Uint8Array(18);crypto.getRandomValues(a);for(var i=0;i<a.length;i++)sid+=('0'+a[i].toString(16)).slice(-2);try{sessionStorage.setItem(k,sid);}catch(e){}}var url='https://s-studio-controller.pages.dev/api/presence/s-logo-remover';function ping(){try{var body=JSON.stringify({sid:sid});if(navigator.sendBeacon&&navigator.sendBeacon(url,new Blob([body],{type:'text/plain'})))return;fetch(url,{method:'POST',headers:{'content-type':'text/plain'},body:body,keepalive:true}).catch(function(){});}catch(e){}}ping();setInterval(ping,30000);document.addEventListener('visibilitychange',function(){if(!document.hidden)ping();});}catch(e){}})();</script>"
+).encode("utf-8")
+_INJECT_MAX_BYTES = 2 * 1024 * 1024  # homepage chhota hai; is se bara skip
+
 
 def fetch_state():
     """Return 'off' only on an explicit controller off; 'on' otherwise."""
@@ -88,6 +99,75 @@ class ControllerGateMiddleware:
             self._cache_at = time.monotonic()
         return state
 
+    async def _app_with_presence(self, scope, receive, send):
+        """Inject PRESENCE_SNIPPET into 200 text/html only; else passthrough.
+
+        Response start is held only until we know the content type. Any
+        non-HTML / encoded / attachment / range response is forwarded
+        exactly as produced (streaming downloads never buffered). HTML is
+        buffered up to a cap; beyond it the original bytes are flushed
+        untouched.
+        """
+        req_headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        if b"range" in req_headers:
+            return await self.app(scope, receive, send)
+        start = None
+        chunks = []
+        total = 0
+        decided = False  # True once we know: inject or passthrough
+
+        async def send_wrapper(message):
+            nonlocal start, total, decided
+            if message["type"] == "http.response.start":
+                headers = {k.lower(): v for k, v in message.get("headers", [])}
+                ctype = headers.get(b"content-type", b"").decode(
+                    "latin-1").lower()
+                encoding = headers.get(b"content-encoding", b"identity")
+                disposition = headers.get(b"content-disposition", b"")
+                if (message.get("status") == 200
+                        and "text/html" in ctype
+                        and encoding in (b"", b"identity")
+                        and b"attachment" not in disposition.lower()):
+                    start = message  # hold; decide after body
+                    return
+                decided = True
+                await send(message)
+                return
+            if message["type"] == "http.response.body" and start is not None:
+                body = message.get("body", b"")
+                total += len(body)
+                if total > _INJECT_MAX_BYTES:
+                    # Bohat bara HTML: asal bytes waisay hi bhej do.
+                    await send(start)
+                    start = None
+                    decided = True
+                    for chunk in chunks:
+                        await send({"type": "http.response.body",
+                                    "body": chunk, "more_body": True})
+                    chunks.clear()
+                    await send(message)
+                    return
+                chunks.append(body)
+                if message.get("more_body"):
+                    return
+                html = b"".join(chunks)
+                if b"</body>" in html:
+                    html = html.replace(
+                        b"</body>", PRESENCE_SNIPPET + b"</body>", 1)
+                else:
+                    html = html + PRESENCE_SNIPPET
+                headers = [(k, v) for k, v in start.get("headers", [])
+                           if k.lower() not in (b"content-length", b"etag")]
+                headers.append(
+                    (b"content-length", str(len(html)).encode()))
+                await send({**start, "headers": headers})
+                await send({"type": "http.response.body", "body": html})
+                start = None
+                return
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http" or not ENABLED:
             return await self.app(scope, receive, send)
@@ -95,6 +175,11 @@ class ControllerGateMiddleware:
         if path in ("/health", "/healthz"):
             return await self.app(scope, receive, send)
         if await self._state() != "off":
+            # ON: sirf homepage jaisi HTML par presence snippet; baaki sab
+            # (download/job/upload/API) bilkul untouched guzarta hai.
+            if scope.get("method", "GET") == "GET" and not path.startswith(
+                    _API_PREFIXES):
+                return await self._app_with_presence(scope, receive, send)
             return await self.app(scope, receive, send)
         # Site is band: friendly closed screen (JSON for API calls).
         if path.startswith(_API_PREFIXES):
