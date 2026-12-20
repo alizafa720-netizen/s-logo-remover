@@ -368,7 +368,9 @@ $("removeBtn").onclick=async()=>{
     const d=await r.json().catch(()=>null);
     if(!r.ok||!d||!d.job_id)
       throw new Error((d&&d.error)||"Server se jawab nahi aaya — dobara try karo.");
-    localStorage.setItem("slr_job", d.job_id); pollJob(d.job_id, Date.now());
+    localStorage.setItem("slr_job", d.job_id);
+    if(d.queue_position) setProgress(3, queueText(d));
+    pollJob(d.job_id, Date.now());
   }catch(err){
     setBusy(false); $("prog").style.display="none";
     showErr(err.message==="Failed to fetch"
@@ -377,6 +379,19 @@ $("removeBtn").onclick=async()=>{
     hint("Kuch masla ho gaya — dobara try karo");
   }
 };
+function queueText(d){
+  // Line mein asal number server se aata hai (chhota kaam pehle,
+  // purana intezar aage). Number 1 = chal raha kaam khatam hotay
+  // hi aapka shuru hoga.
+  const pos=d.queue_position, ahead=d.queue_ahead;
+  if(!pos) return "Line mein hai — server busy hai, thora intezar karo...";
+  if(pos===1 && ahead>0)
+    return "Line mein aapka number 1 hai — chal raha kaam khatam hotay hi aapka shuru hoga, page khula rakho";
+  if(ahead===0)
+    return "Line mein aapka number 1 hai — aapka kaam shuru honay wala hai, page khula rakho";
+  return "Line mein aapka number "+pos+" hai — aap se pehle "+ahead
+    +(ahead===1?" kaam hai":" kaam hain")+", thora intezar karo, page khula rakho";
+}
 function fmtElapsed(s){
   s=Math.max(0,Math.floor(s||0));
   const h=Math.floor(s/3600), m=Math.floor(s%3600/60), ss=s%60;
@@ -401,7 +416,7 @@ function pollJob(id, started, fails){
       }
       const el=fmtElapsed(d.elapsed_s);
       if(d.status==="queued")
-        setProgress(3,"Line mein hai — server busy hai, thora intezar karo... ("+el+" ho gaye, page khula rakho)");
+        setProgress(3,queueText(d)+" ("+el+" ho gaye)");
       else if(d.status==="running")
         setProgress(Math.max(4,d.progress||4),
           ((d.progress||0)<8 ? "AI logo dhoond / tayyari kar raha hai..."
