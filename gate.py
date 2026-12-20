@@ -59,7 +59,7 @@ _CLOSED_HTML = (
 _API_PREFIXES = ("/jobs", "/detect", "/remove-photo", "/remove-video")
 
 PRESENCE_SNIPPET = (
-    "<script>(function(){try{var k='sctl-sid',sid=null;try{sid=sessionStorage.getItem(k);}catch(e){}if(!sid||!/^[A-Za-z0-9_-]{16,64}$/.test(sid)){sid='';var a=new Uint8Array(18);crypto.getRandomValues(a);for(var i=0;i<a.length;i++)sid+=('0'+a[i].toString(16)).slice(-2);try{sessionStorage.setItem(k,sid);}catch(e){}}var url='https://s-studio-controller.pages.dev/api/presence/s-logo-remover';function ping(){try{var body=JSON.stringify({sid:sid});if(navigator.sendBeacon&&navigator.sendBeacon(url,new Blob([body],{type:'text/plain'})))return;fetch(url,{method:'POST',headers:{'content-type':'text/plain'},body:body,keepalive:true}).catch(function(){});}catch(e){}}ping();setInterval(ping,30000);document.addEventListener('visibilitychange',function(){if(!document.hidden)ping();});}catch(e){}})();</script>"
+    "<script>(function(){try{var k='sctl-sid',sid=null;try{sid=sessionStorage.getItem(k);}catch(e){}if(!sid||!/^[A-Za-z0-9_-]{16,64}$/.test(sid)){sid='';var a=new Uint8Array(18);crypto.getRandomValues(a);for(var i=0;i<a.length;i++)sid+=('0'+a[i].toString(16)).slice(-2);try{sessionStorage.setItem(k,sid);}catch(e){}}var base='https://s-studio-controller.pages.dev/api/';function send(path){try{var body=JSON.stringify({sid:sid});if(navigator.sendBeacon&&navigator.sendBeacon(base+path,new Blob([body],{type:'text/plain'})))return;fetch(base+path,{method:'POST',headers:{'content-type':'text/plain'},body:body,keepalive:true}).catch(function(){});}catch(e){}}function ping(){send('presence/s-logo-remover');}function leave(){send('presence-leave/s-logo-remover');}ping();setInterval(ping,5000);document.addEventListener('visibilitychange',function(){if(!document.hidden)ping();});window.addEventListener('pageshow',ping);window.addEventListener('pagehide',leave);window.addEventListener('beforeunload',leave);}catch(e){}})();</script>"
 ).encode("utf-8")
 _INJECT_MAX_BYTES = 2 * 1024 * 1024  # homepage chhota hai; is se bara skip
 
@@ -157,9 +157,13 @@ class ControllerGateMiddleware:
                 else:
                     html = html + PRESENCE_SNIPPET
                 headers = [(k, v) for k, v in start.get("headers", [])
-                           if k.lower() not in (b"content-length", b"etag")]
+                           if k.lower() not in (b"content-length", b"etag",
+                                                b"cache-control")]
                 headers.append(
                     (b"content-length", str(len(html)).encode()))
+                # HTML hamesha revalidate ho taake naya snippet foran mile;
+                # download/API/asset caching bilkul untouched hai.
+                headers.append((b"cache-control", b"no-cache"))
                 await send({**start, "headers": headers})
                 await send({"type": "http.response.body", "body": html})
                 start = None
