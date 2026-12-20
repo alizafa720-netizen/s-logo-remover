@@ -108,6 +108,12 @@ PRESET = os.environ.get("X264_PRESET", "superfast")
 # user gets a friendly "server busy" message instead of a hang.
 MAX_PARALLEL_JOBS = _env_int("MAX_PARALLEL_JOBS", 1, lo=1, hi=8)
 MAX_QUEUED_JOBS = _env_int("MAX_QUEUED_JOBS", 4, lo=1, hi=64)
+# Chhoti video pehle (shortest-job-first): line mein chhota kaam bari
+# video ke peeche ghanton nahi rukta. Lekin bari video hamesha peeche
+# bhi nahi rehti: itni dair line mein rehne ke baad wo FIFO mein sab
+# se aage aa jati hai (aging, starvation guard). Sirf ORDER badalta
+# hai — engine/quality bilkul waisi hi.
+QUEUE_AGING_S = _env_int("QUEUE_AGING_S", 600, lo=0, hi=86400)
 JOB_TTL_S = _env_int("JOB_TTL_S", 86400, lo=60)  # result kept 24h
 JOB_ROOT = os.environ.get("JOB_ROOT", "/tmp/slr-jobs")
 # Disk guard: free-host disks are small and one job can hold a 2GB
@@ -177,7 +183,113 @@ PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "public")
 
 _jobs = {}
 _jobs_lock = threading.Lock()
-_job_slots = threading.BoundedSemaphore(MAX_PARALLEL_JOBS)
+
+# --- queue scheduler: chhota kaam pehle + aging + position -----------
+# Pehle har job thread semaphore par rukta tha: order pakka nahi tha,
+# position maloom nahi thi, aur sync route (_heavy_sync) line ko
+# paar karke slot le sakta tha. Ab MAX_PARALLEL_JOBS worker threads
+# line se sab se chhota kaam uthate hain (photo/chhoti video pehle),
+# QUEUE_AGING_S se zyada intezar wala kaam FIFO mein aage aa jata hai
+# (bari video kabhi hamesha peeche nahi rehti), aur har queued job ki
+# asal position API se milti hai. Engine/quality untouched.
+_sched_cond = threading.Condition(threading.Lock())
+_pending = []          # (job_id, args, seq, est_work, queued_at)
+_running_jobs = 0
+_heavy_active = 0      # sync-route heavy kaam (wahi slot gintee)
+_queue_seq = 0
+_workers_started = False
+EST_UNKNOWN = 1e12     # probe fail: line ke aakhir mein, error wahan milega
+
+
+def _est_work(kind, info, path=None):
+    """Kaam ka andaza (sirf order ke liye, quality se koi lena dena nahi).
+    Video: frames x megapixels. Photo: ek frame, hamesha chhota."""
+    if kind != "video":
+        return 2.0
+    if not info:
+        return EST_UNKNOWN
+    frames = (info.get("duration") or 0) * (info.get("fps") or 30)
+    megapixels = (info.get("w") or 0) * (info.get("h") or 0) / 1e6
+    if frames > 0 and megapixels > 0:
+        return frames * megapixels
+    try:  # duration maloom nahi: file size andaza
+        return max(10.0, os.path.getsize(path) / 1e6 * 10)
+    except Exception:
+        return EST_UNKNOWN
+
+
+def _order_key(entry, now):
+    _jid, _args, seq, est, queued_at = entry
+    if now - queued_at >= QUEUE_AGING_S:
+        return (0, seq)            # purana intezar: FIFO, sab se aage
+    return (1, est, seq)           # warna chhota kaam pehle
+
+
+def _queue_snapshot(job_id=None):
+    """Line ki asal haalat. position 1 = agla number (chal raha kaam
+    khatam hotay hi shuru). queue_ahead = is se pehle kul kaam
+    (chal rahe + line mein aage wale)."""
+    now = time.time()
+    with _sched_cond:
+        order = [e[0] for e in sorted(_pending,
+                                      key=lambda e: _order_key(e, now))]
+        running = _running_jobs + _heavy_active
+    snap = {"queued_total": len(order), "running_jobs": running,
+            "queue_position": None, "queue_ahead": None}
+    if job_id in order:
+        pos = order.index(job_id) + 1
+        snap["queue_position"] = pos
+        snap["queue_ahead"] = running + pos - 1
+    return snap
+
+
+def _worker_loop():
+    global _running_jobs
+    while True:
+        with _sched_cond:
+            while not _pending or \
+                    _running_jobs + _heavy_active >= MAX_PARALLEL_JOBS:
+                _sched_cond.wait()
+            now = time.time()
+            entry = min(_pending, key=lambda e: _order_key(e, now))
+            _pending.remove(entry)
+            _running_jobs += 1
+        try:
+            _run_job(*entry[1])
+        except Exception:
+            pass  # _run_job apni error khud job mein likhta hai
+        finally:
+            with _sched_cond:
+                _running_jobs -= 1
+                _sched_cond.notify_all()
+
+
+def _submit_job(job_id, args):
+    """Job line mein dalo; uski position wapas. Worker threads pehli
+    dafa bante hain (MAX_PARALLEL_JOBS jitne, is se zyada kabhi nahi)."""
+    global _queue_seq, _workers_started
+    job = _jobs.get(job_id) or {}
+    with _sched_cond:
+        _queue_seq += 1
+        _pending.append((job_id, args, _queue_seq,
+                         job.get("est_work") or EST_UNKNOWN,
+                         job.get("queued_at") or time.time()))
+        # Position yahin, lock ke andar ginno: worker foran utha le to
+        # baad wala snapshot number gayab kar deta tha.
+        now = time.time()
+        order = [e[0] for e in sorted(_pending,
+                                      key=lambda e: _order_key(e, now))]
+        pos = order.index(job_id) + 1
+        running = _running_jobs + _heavy_active
+        snap = {"queued_total": len(order), "running_jobs": running,
+                "queue_position": pos,
+                "queue_ahead": running + pos - 1}
+        if not _workers_started:
+            _workers_started = True
+            for _ in range(MAX_PARALLEL_JOBS):
+                threading.Thread(target=_worker_loop, daemon=True).start()
+        _sched_cond.notify_all()
+    return snap
 
 app = FastAPI(title="S Logo Remover")
 app.add_middleware(
@@ -1968,9 +2080,12 @@ def health():
                      if v.get("status") == "running")
         queued = sum(1 for v in _jobs.values()
                      if v.get("status") in ("queued", "uploading"))
+    snap = _queue_snapshot()
     return {"ok": True, "service": "s-logo-remover", "engine": ENGINE_USED,
             "crf": CRF, "max_upload_mb": MAX_UPLOAD_MB,
             "active_jobs": active, "queued_jobs": queued,
+            "pending_jobs": snap["queued_total"],
+            "max_parallel_jobs": MAX_PARALLEL_JOBS,
             "disk_free_mb": _disk_free_mb(JOB_ROOT)}
 
 
@@ -2019,12 +2134,19 @@ def _heavy_sync(fn, *args):
     and OOM the host. Runs in a threadpool (caller), never on the
     event loop — previously one sync call froze /health, polling
     and the gate for the whole cleaning duration."""
-    if not _job_slots.acquire(blocking=False):
-        raise _ServerBusy()
+    global _heavy_active
+    with _sched_cond:
+        # Line mein kaam ho to sync route paar karke slot nahi leta
+        # (pehle semaphore barging se queued job peeche reh jata tha).
+        if _pending or _running_jobs + _heavy_active >= MAX_PARALLEL_JOBS:
+            raise _ServerBusy()
+        _heavy_active += 1
     try:
         return fn(*args)
     finally:
-        _job_slots.release()
+        with _sched_cond:
+            _heavy_active -= 1
+            _sched_cond.notify_all()
 
 
 @app.post("/detect")
@@ -2153,7 +2275,8 @@ def _save_job(job_id):
         data = {k: job.get(k) for k in
                 ("status", "progress", "kind", "tmp", "out", "path",
                  "x", "y", "w", "h", "auto", "created_at",
-                 "finished_at", "error", "seconds")}
+                 "finished_at", "error", "seconds",
+                 "est_work", "queued_at")}
         with open(os.path.join(job["tmp"], "job.json"), "w") as fh:
             json.dump(data, fh)
     except Exception:
@@ -2191,13 +2314,19 @@ def _resume_jobs():
                 if status != "uploading" and job.get("path") and \
                         os.path.exists(job["path"]) and job.get("out"):
                     job["status"] = "queued"
+                    job.setdefault("est_work",
+                                   2.0 if job["kind"] != "video"
+                                   else EST_UNKNOWN)
+                    # Restart se pehle ka intezar ginna hai: queued_at
+                    # created_at hi rehta hai, aging se ye aage aayega.
+                    job.setdefault("queued_at", job.get("created_at")
+                                   or time.time())
                     _jobs[name] = job
-                    threading.Thread(
-                        target=_run_job,
-                        args=(name, job["kind"], job["path"], job["out"],
-                              job.get("x"), job.get("y"), job.get("w"),
-                              job.get("h"), job.get("auto") or 0),
-                        daemon=True).start()
+                    _submit_job(name, (name, job["kind"], job["path"],
+                                       job["out"], job.get("x"),
+                                       job.get("y"), job.get("w"),
+                                       job.get("h"),
+                                       job.get("auto") or 0))
                 else:
                     job["status"] = "error"
                     job["error"] = ("Server restart ho gaya tha — "
@@ -2265,55 +2394,56 @@ def _run_job(job_id, kind, path, out, x, y, w, h, auto):
     job = _jobs.get(job_id)
     if job is None:
         return
-    with _job_slots:  # bounded concurrency; extra jobs wait as "queued"
-        job["status"] = "running"
-        job["progress"] = 1
-        t0 = time.time()
+    # Slot scheduler deta hai (_worker_loop); seedha call (tests)
+    # bhi waisa hi chalta hai. Status yahin running hota hai.
+    job["status"] = "running"
+    job["progress"] = 1
+    t0 = time.time()
+    try:
+        if kind == "video":
+            info = job.get("_info") or probe(path)
+            if MAX_DURATION_S and info["duration"] > MAX_DURATION_S:
+                raise ValueError(
+                    f"Video bohat lambi hai (max {int(MAX_DURATION_S)} second).")
+            if auto:
+                job["progress"] = 2  # detection phase
+            box, conf = resolve_box(path, info, x, y, w, h, auto)
+            job["box"] = box
+            if conf is not None:
+                job["confidence"] = conf
+            def _prog(p):
+                p = max(int(p), job.get("progress") or 0)  # monotonic
+                if p != job.get("progress"):
+                    job["progress"] = p
+                    _save_job(job_id)
+            job["frames"] = process_video(
+                path, out, info, box, progress_cb=_prog,
+                checkpoint_dir=os.path.join(job["tmp"], "chunks"))
+        else:
+            job["box"] = process_photo(path, out, x, y, w, h, auto)
+            job["progress"] = 100
+        job["status"] = "done"
+        job["seconds"] = round(time.time() - t0, 1)
+    except subprocess.TimeoutExpired:
+        job["status"] = "error"
+        job["error"] = ("Server par time zyada lag gaya — "
+                        "chhoti video try karo.")
+    except Exception as e:  # surfaced to the user, never a raw 500 page
+        job["status"] = "error"
+        job["error"] = str(e) or "Kuch masla ho gaya — dobara try karo."
+    finally:
+        job["finished_at"] = time.time()
+        _save_job(job_id)
+        # Terminal state: input + chunk segments are dead weight
+        # (a failed 2GB upload used to sit on disk for 24h, and
+        # a done long video kept segments + output = 2x disk).
+        # Only the result + job.json stay for the TTL.
         try:
-            if kind == "video":
-                info = probe(path)
-                if MAX_DURATION_S and info["duration"] > MAX_DURATION_S:
-                    raise ValueError(
-                        f"Video bohat lambi hai (max {int(MAX_DURATION_S)} second).")
-                if auto:
-                    job["progress"] = 2  # detection phase
-                box, conf = resolve_box(path, info, x, y, w, h, auto)
-                job["box"] = box
-                if conf is not None:
-                    job["confidence"] = conf
-                def _prog(p):
-                    p = max(int(p), job.get("progress") or 0)  # monotonic
-                    if p != job.get("progress"):
-                        job["progress"] = p
-                        _save_job(job_id)
-                job["frames"] = process_video(
-                    path, out, info, box, progress_cb=_prog,
-                    checkpoint_dir=os.path.join(job["tmp"], "chunks"))
-            else:
-                job["box"] = process_photo(path, out, x, y, w, h, auto)
-                job["progress"] = 100
-            job["status"] = "done"
-            job["seconds"] = round(time.time() - t0, 1)
-        except subprocess.TimeoutExpired:
-            job["status"] = "error"
-            job["error"] = ("Server par time zyada lag gaya — "
-                            "chhoti video try karo.")
-        except Exception as e:  # surfaced to the user, never a raw 500 page
-            job["status"] = "error"
-            job["error"] = str(e) or "Kuch masla ho gaya — dobara try karo."
-        finally:
-            job["finished_at"] = time.time()
-            _save_job(job_id)
-            # Terminal state: input + chunk segments are dead weight
-            # (a failed 2GB upload used to sit on disk for 24h, and
-            # a done long video kept segments + output = 2x disk).
-            # Only the result + job.json stay for the TTL.
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-            shutil.rmtree(os.path.join(job["tmp"], "chunks"),
-                          ignore_errors=True)
+            os.remove(path)
+        except OSError:
+            pass
+        shutil.rmtree(os.path.join(job["tmp"], "chunks"),
+                      ignore_errors=True)
 
 
 async def _start_job(kind, file, x, y, w, h, auto):
@@ -2363,11 +2493,27 @@ async def _start_job(kind, file, x, y, w, h, auto):
         return err("Server abhi busy hai — thori dair baad try karo.", 503)
     job["path"] = path
     job["status"] = "queued"
+    job["queued_at"] = time.time()
+    # Order ke liye kaam ka andaza: video probe (ffprobe, halka) yahin
+    # kar lo, _run_job wahi info dobara istemal karta hai (doosra probe
+    # nahi). Probe fail ho to job line ke aakhir mein jata hai aur asal
+    # error _run_job mein waisa hi milta hai jaisa pehle milta tha.
+    if kind == "video":
+        try:
+            info = await run_in_threadpool(probe, path)
+            job["_info"] = info
+            job["est_work"] = _est_work(kind, info, path)
+        except Exception:
+            job["est_work"] = EST_UNKNOWN
+    else:
+        job["est_work"] = _est_work(kind, None, path)
     _save_job(job_id)
-    threading.Thread(target=_run_job,
-                     args=(job_id, kind, path, out, x, y, w, h, auto),
-                     daemon=True).start()
-    return {"ok": True, "job_id": job_id, "status": "queued"}
+    snap = _submit_job(job_id, (job_id, kind, path, out, x, y, w, h, auto))
+    return {"ok": True, "job_id": job_id, "status": "queued",
+            "queue_position": snap["queue_position"],
+            "queue_ahead": snap["queue_ahead"],
+            "queued_total": snap["queued_total"],
+            "running_jobs": snap["running_jobs"]}
 
 
 @app.post("/jobs/remove-video")
@@ -2401,6 +2547,15 @@ def job_status(job_id: str):
            "kind": job.get("kind", "video"),
            "elapsed_s": int(time.time()
                             - (job.get("created_at") or time.time()))}
+    snap = _queue_snapshot(job_id)
+    out["queue_position"] = (snap["queue_position"]
+                             if out["status"] == "queued" else
+                             0 if out["status"] == "running" else None)
+    out["queue_ahead"] = (snap["queue_ahead"]
+                          if out["status"] == "queued" else
+                          0 if out["status"] == "running" else None)
+    out["queued_total"] = snap["queued_total"]
+    out["running_jobs"] = snap["running_jobs"]
     if job.get("status") == "error":
         out["error"] = job.get("error") or "Kuch masla ho gaya — dobara try karo."
     if job.get("status") == "done":
